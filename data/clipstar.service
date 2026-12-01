@@ -1,0 +1,19 @@
+[Unit]
+Description=ClipStar Clipboard Daemon
+
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/clipstar --daemon
+Restart=on-failure
+RestartSec=3s
+
+Environment=DISPLAY=:0
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical-session.target

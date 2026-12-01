@@ -1,0 +1,11 @@
+# Build output
+build/
+*.o
+
+# Editor and tool caches
+.cache/
+TAGS
+*.bak
+*~
+*.swp
+*.swo

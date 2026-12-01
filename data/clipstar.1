@@ -1,0 +1,762 @@
+.TH CLIPSTAR 1 "June 2026" "clipstar 1.0.1025" "User Commands"
+.
+.SH NAME
+clipstar \- ncurses clipboard history manager, background watcher, sharing client, and QR generator
+.
+.SH SYNOPSIS
+.B clipstar
+.RI [ OPTION ]
+.
+.SH DESCRIPTION
+.B clipstar
+is a keyboard-driven clipboard history manager for X11 and XWayland sessions.
+It is distributed as one executable with three operating modes.
+Without arguments it opens an interactive ncurses TUI.
+With
+.BR \-\-daemon
+it starts the background clipboard watcher.
+With
+.BR \-\-launcher
+it opens the TUI inside
+.BR x\-terminal\-emulator
+with single-instance protection and desktop notifications.
+.PP
+The daemon stores clipboard entries in SQLite, tracks the item that is actually
+active in the system clipboard, removes expired generated links, and performs
+background link-sharing and QR-code jobs.
+The TUI browses, searches, selects, opens, edits, pins, shares, deletes, and
+restores stored items.
+.PP
+Supported item types include plain text, URLs, images, files, folders,
+grouped file/folder payloads, and grouped URL payloads.
+Press
+.B Enter
+to restore the focused item or compatible selection to the clipboard.
+Press
+.B Space
+to open the focused item, edit or view TEXT, or enter a MULTI dialog.
+.
+.SH OPTIONS
+.TP
+.B \-\-daemon
+Run the clipboard watcher and background sharing service.
+Only one daemon instance per user is allowed.
+.TP
+.B \-\-launcher
+Check whether a TUI instance is already holding
+.I /run/user/$UID/clipstar.lock
+and, if so, show a notification via
+.BR notify-send (1)
+and exit successfully.
+Otherwise, execute
+.BR x-terminal-emulator
+with
+.B \-\-title clipstar
+and
+.B \-e
+pointing to the current
+.B clipstar
+binary, inheriting the caller's environment (including
+.B VISUAL
+and
+.BR EDITOR ).
+If
+.B x-terminal-emulator
+cannot be launched, show a critical notification (or print to stderr) and exit
+with status 1.
+.TP
+.BR \-h ", " \-\-help
+Print usage information and exit.
+.TP
+.BR \-v ", " \-\-version
+Print the program version and exit.
+.
+.SH ARCHITECTURE
+The daemon watches the X11
+.B CLIPBOARD
+selection and writes history to a SQLite database opened in WAL mode.
+The TUI reads and updates the same database.
+.PP
+For asynchronous
+.B Ctrl\-G
+and
+.B Ctrl\-R
+operations, the TUI sends a request to the daemon through the private
+Unix-domain socket:
+.PP
+.RS
+.nf
+/run/user/$UID/clipstar-share.sock
+.fi
+.RE
+.PP
+The socket is created with mode
+.BR 0600 .
+The daemon acknowledges a valid request, performs the job in a background
+worker, copies the result to the system clipboard, and records completion state
+in SQLite.
+If the TUI is open, completion is shown in its status bar.
+Otherwise the daemon may invoke
+.BR notify-send (1).
+.
+.SH ITEM TYPES
+.TP
+.B TEXT
+Plain UTF-8 text.
+Pressing
+.B Space
+opens a temporary text file and may update the same database row after an
+external editor saves it.
+.TP
+.B URL
+One HTTP or HTTPS URL.
+.TP
+.B IMAGE
+Stored binary image data.
+Recognised formats include PNG, JPEG, WebP, GIF, SVG, TIFF, BMP, HEIF, AVIF,
+HEIC, JXL, ICO, XPM, and PBM.
+.TP
+.B FILE
+One copied file path.
+.TP
+.B FOLDER
+One copied directory path.
+.TP
+.B MULTI
+A grouped FILE/FOLDER payload or a grouped URL payload.
+URL groups use the internal MIME type
+.BR application/x-clipstar-multi-url .
+.TP
+.B MISSING
+A FILE or FOLDER path that no longer exists.
+A FILE/FOLDER MULTI row is shown as MISSING in the main list only when all of
+its paths are missing.
+.
+.SH INTERFACE CONCEPTS
+.SS Active clipboard marker
+The red
+.B ◉
+marker is called the
+.I reddot
+in clipstar source and documentation.
+It identifies the database row that actually matches the current system
+clipboard.
+.PP
+The daemon maintains
+.B active_clip_id
+in SQLite.
+If the clipboard changes to whitespace-only text, a cut-file operation, or an
+unsupported target, the value is cleared instead of incorrectly marking the
+newest history row.
+.
+.SS Cursor and footer
+The focused row uses a light-gray background with black bold text.
+The footer keeps common shortcut hints visible on a light-gray background.
+Temporary status messages use a black segment on the right and do not replace
+the shortcut hints.
+.PP
+ID, type, MIME, and new expiration details use a 250 ms navigation debounce.
+An expiration countdown belonging to the previous row is removed immediately
+when navigation begins.
+Long shortcut hints scroll only when the terminal is too narrow.
+.
+.SS Contextual Help
+Press
+.B Ctrl-?
+(often
+.BR Ctrl+Shift+/ )
+to open help for the active context: Normal, Search, URL MULTI, or
+FILE/FOLDER MULTI.
+Help supports line/page scrolling and terminal resizing.
+When displayed above a MULTI dialog, resize rebuilds and recentres all modal
+layers while preserving cursor and viewport state.
+.
+.SS Pinning
+At most five clips may be pinned.
+Pinned order is the order in which clips were pinned and does not change when a
+pinned clip becomes active.
+Pinned clips are protected from direct deletion and from
+.BR Shift+Delete .
+.PP
+A pinned MULTI clip cannot be modified by deleting internal members.
+An internal URL, FILE, or FOLDER that also exists as an individually pinned
+clip cannot be removed from another MULTI item.
+If a MULTI selection contains a protected member, the whole deletion is
+rejected before confirmation.
+.
+.SH NORMAL MODE CONTROLS
+.TP
+.BR Up " / " Down
+Move one row.
+.B Ctrl-P
+and
+.B Ctrl-N
+are alternatives.
+.TP
+.BR PgUp " / " PgDn
+Move one page.
+.TP
+.BR Home " / " End
+Jump to the first or last row.
+.TP
+.BR Shift+Up " / " Shift+Down
+Extend or toggle range selection.
+.TP
+.BR Shift+PgUp " / " Shift+PgDn
+Extend selection by one page.
+.TP
+.BR Shift+Home " / " Shift+End
+Extend selection to the first or last row.
+.TP
+.B Enter
+Copy the focused row, or a compatible selection, to the system clipboard and
+exit.
+.TP
+.B Space
+Operate on the focused row only.
+Open URLs, images, files, and folders through
+.BR xdg-open (1);
+open a MULTI dialog; or view/edit TEXT through the external-editor workflow.
+An existing selection is cleared first.
+.TP
+.B Ctrl-O
+Pin or unpin the focused row.
+.TP
+.B Ctrl-G
+Create a paste link or shorten URL content in the daemon.
+.TP
+.B Ctrl-R
+Generate an SVG QR code from TEXT/URL content in the daemon.
+.TP
+.B /
+Enter Search Mode.
+.TP
+.B Delete
+Delete the focused row or selected rows after confirmation.
+Pinned rows are refused.
+.TP
+.B Shift+Delete
+Delete all unpinned history after confirmation.
+.TP
+.BR r " / " F5
+Reload the database.
+.TP
+.B Ctrl-?
+Open Normal Help.
+.TP
+.B Esc
+Clear selection if present; otherwise quit.
+.TP
+.BR q " / " Q
+Quit.
+.
+.SH SEARCH MODE
+Press
+.B /
+to open the live fuzzy-search field.
+While the query is empty, list actions are blocked.
+Search considers preview text, MIME type, and item ID.
+Preview matches receive the highest field weight.
+.PP
+Exact substrings, longer queries, adjacent characters, and word-boundary
+matches receive bonuses.
+Wide spans receive a penalty.
+Results without an ordered subsequence match are hidden.
+Matched characters are rendered bold and underlined.
+.PP
+Search is case-insensitive and UTF-8 aware.
+The database also maintains an FTS5 trigram table, while interactive scoring is
+performed on the loaded preview strings.
+.
+.SS Search result controls
+Normal navigation, selection,
+.BR Enter ,
+.BR Space ,
+.BR Delete ,
+.BR Ctrl-O ,
+.BR Ctrl-G ,
+.BR Ctrl-R ,
+and
+.B Ctrl-?
+operate on the filtered results.
+.PP
+.B Esc
+clears a selection first; otherwise it closes Search Mode and restores the
+previous focused item and viewport when possible.
+Editing a TEXT result may cause it to disappear if the saved content no longer
+matches the query.
+.
+.SS Query editing
+.TP
+.BR Left " / " Right
+Move one Unicode character.
+.B Ctrl-B
+and
+.B Ctrl-F
+are alternatives.
+.TP
+.BR Home " / " End
+Move to the beginning or end.
+.B Ctrl-A
+and
+.B Ctrl-E
+are alternatives.
+.TP
+.BR Alt-B " / " Alt-F
+Move one word.
+.TP
+.BR Backspace " / " Ctrl-H
+Delete the previous character.
+.TP
+.BR Delete " / " Ctrl-D
+Delete the next character.
+.TP
+.BR Ctrl-W " / " Alt-Backspace
+Kill the previous word.
+.TP
+.B Alt-D
+Kill the next word.
+.TP
+.B Ctrl-K
+Kill from cursor to end.
+.TP
+.B Ctrl-U
+Kill from beginning to cursor.
+.TP
+.B Ctrl-Y
+Yank killed query text.
+.TP
+.B Ctrl-T
+Transpose adjacent characters.
+.
+.SH TEXT VIEWING AND EDITING
+Press
+.B Space
+on a TEXT row.
+clipstar writes the current text to a private temporary file and selects a
+program in this order:
+.PP
+.RS
+.nf
+VISUAL -> EDITOR -> xdg-open
+.fi
+.RE
+.
+.SS Monitored editing
+When
+.B VISUAL
+or
+.B EDITOR
+is set, clipstar suspends ncurses, parses the configured command and its
+arguments, appends the temporary path, runs the editor, and waits for it to
+exit.
+The database row is updated only when the file was saved with different
+content.
+.PP
+The same ID, original timestamp, list position, pinned state, and TEXT type are
+preserved.
+If the edited row was active in the system clipboard, clipstar refreshes the
+clipboard without creating a duplicate history row.
+Whitespace-only or empty saved content is rejected.
+Edited files larger than 8 MiB are rejected.
+.PP
+Graphical editors should be configured with a wait option, for example:
+.PP
+.RS
+.nf
+VISUAL="gnome-text-editor --wait"
+VISUAL="code --wait"
+VISUAL="emacsclient -c -a emacs"
+.fi
+.RE
+.
+.SS View-only fallback
+When neither variable is present, clipstar opens the temporary file with
+.BR xdg-open (1)
+and reports that it was opened in view-only mode.
+Changes made through this fallback are not monitored and do not update the
+database.
+.
+.SH MULTI DIALOGS
+.SS Common navigation
+.TP
+.BR Up " / " Down
+Move one member.
+.B Ctrl-P
+and
+.B Ctrl-N
+are alternatives.
+.TP
+.BR PgUp " / " PgDn
+Move one page.
+.TP
+.BR Home " / " End
+Jump to the first or last member.
+.TP
+.B Shift navigation
+Extend local selection.
+.TP
+.B Ctrl+click
+Toggle one member.
+.TP
+.B Esc
+Clear local selection if present; otherwise close the dialog.
+.
+.SS URL MULTI
+.TP
+.B Space
+Open the focused URL in the default browser.
+.TP
+.B Enter
+Copy the focused URL or selected URLs as a new clipboard item.
+.TP
+.B Delete
+Remove the focused URL or selection when pin protection permits it.
+.TP
+.B Ctrl-G
+Clear local selection and shorten only the URL under the cursor.
+.TP
+.B Ctrl-R
+Clear local selection and generate a QR code only for the URL under the cursor.
+.TP
+.B Ctrl-?
+Open URL MULTI Help.
+.PP
+Generated URLs with expiration metadata display the same live countdown used in
+the main list.
+.
+.SS FILE/FOLDER MULTI
+.TP
+.B Space
+Open the focused existing path.
+.TP
+.B Enter
+Copy the focused path or selected valid paths as a new clipboard item.
+.TP
+.B Delete
+Remove the focused path or selection when pin protection permits it.
+.TP
+.B Ctrl-?
+Open FILE/FOLDER MULTI Help.
+.PP
+Missing paths cannot be opened or copied.
+Deleting members updates the original row in place.
+More than one remaining member stays MULTI; one member becomes FILE, FOLDER, or
+URL as appropriate; no members deletes the row.
+If the row was active, the system clipboard is synchronized with the new
+payload.
+.
+.SH SHARING WITH CTRL-G
+Sharing runs only after an explicit
+.B Ctrl-G
+action and requires the daemon.
+.TP
+.B One TEXT row
+Upload the text to dpaste and copy a paste link requesting a seven-day expiry.
+.TP
+.B One URL row
+Shorten the URL through is.gd.
+.TP
+.B Several URL rows
+Shorten every URL and copy newline-separated results.
+.TP
+.B One URL MULTI row
+Shorten every URL in that group.
+.TP
+.B Mixed TEXT and URL content
+Combine the selected items with blank-line separators and create one dpaste
+link.
+.TP
+.B URL inside URL MULTI
+Shorten only the URL under the cursor.
+.PP
+IMAGE and FILE/FOLDER content are not shareable.
+Known is.gd and v.gd links are rejected before a network request.
+Common already-shortened, invalid-URL, rate-limit, and outage responses are
+converted to readable messages.
+.PP
+Text/paste content is sent to
+.BR dpaste.com .
+URLs are sent to
+.BR is.gd .
+Do not use this command for content that should not be transmitted to those
+services.
+.
+.SH QR CODES WITH CTRL-R
+From the main list,
+.B Ctrl-R
+accepts one or more individual TEXT and URL items.
+Selected content is combined in display order with blank-line separators.
+A URL MULTI row is refused from the main list; open it and choose one URL.
+.PP
+The daemon creates the QR code locally with libqrencode and copies it as an SVG
+IMAGE with MIME type
+.BR image/svg+xml .
+The SVG uses square black modules on a white background.
+Error correction is attempted in the order H, Q, M, and L to fit the payload.
+.PP
+QR generation does not send content to dpaste or is.gd.
+.
+.SH GENERATED LINK EXPIRATION
+Paste creation requests seven-day expiry.
+The daemon records the generated flag and expiration timestamp.
+The TUI displays a live countdown for the stable focused item.
+The daemon periodically removes expired generated clips from the local
+database, including pinned clips.
+.PP
+Remote data retention is ultimately controlled by the remote paste service.
+Local deletion does not itself guarantee remote deletion outside the requested
+expiry policy.
+.
+.SH MOUSE CONTROLS
+.TP
+.B Left click
+Focus a row and clear an ordinary range selection.
+.TP
+.B Double left click
+Copy and exit; inside MULTI, activate the clicked member.
+.TP
+.B Ctrl+click
+Toggle manual selection.
+.TP
+.B Scroll wheel
+Navigate the active list or dialog.
+.
+.SH COPY AND DELETE RULES
+TEXT and URL selections are copied as newline-separated plain text.
+Compatible FILE/FOLDER selections are copied as a file clipboard payload.
+IMAGE multi-copy and unsupported mixed selections are rejected.
+Missing paths are never copied or opened.
+.PP
+Temporary status messages disappear when the user performs another action, but
+footer shortcut hints remain visible.
+.
+.SH DAEMON
+The daemon requires an active X11 display.
+On Wayland it connects through XWayland.
+It monitors the
+.B CLIPBOARD
+selection, not
+.BR PRIMARY .
+.PP
+Exact duplicate clipboard entries are suppressed or reconciled with the
+existing row.
+Cut operations using
+.B x-special/gnome-copied-files
+are ignored because source paths may become invalid after a move.
+.PP
+The default history cap is 5,000 unpinned entries.
+Oldest unpinned rows are pruned after insertion.
+Pinned rows are excluded from ordinary history pruning, although generated
+paste rows are still removed when their recorded expiration is reached.
+.PP
+When compiled with
+.BR -DHAVE_XFIXES ,
+clipboard ownership changes are event-driven.
+Without XFixes, the fallback poll interval is 250 ms.
+.
+.SH FILES
+.TP
+.I $XDG_DATA_HOME/clipstar/clipstar.db
+SQLite history and application-state database.
+.TP
+.I ~/.local/share/clipstar/clipstar.db
+Database location when
+.B XDG_DATA_HOME
+is unset.
+.TP
+.I /run/user/$UID/clipstar.lock
+TUI single-instance lock.
+.TP
+.I /run/user/$UID/clipstar-daemon.lock
+Daemon single-instance lock.
+.TP
+.I /run/user/$UID/clipstar-share.sock
+Private sharing/QR socket, mode 0600.
+.TP
+.I $XDG_RUNTIME_DIR/clipstar-text-ID-XXXXXX.txt
+Temporary TEXT file used for view/edit operations.
+.TP
+.I ~/.config/systemd/user/clipstar.service
+Recommended user service.
+.TP
+.I ~/.local/share/man/man1/clipstar.1
+Locally installed manual page.
+.
+.SH ENVIRONMENT
+.TP
+.B VISUAL
+Preferred monitored editor for TEXT items.
+May contain program arguments.
+Has priority over
+.BR EDITOR .
+.TP
+.B EDITOR
+Fallback monitored editor when
+.B VISUAL
+is unset or empty.
+.TP
+.B XDG_DATA_HOME
+Overrides the default database data directory.
+.TP
+.B XDG_RUNTIME_DIR
+Preferred directory for temporary TEXT files and runtime resources.
+.TP
+.B HOME
+Used to derive fallback local paths.
+.TP
+.B DISPLAY
+X11/XWayland display used by the daemon.
+.TP
+.B WAYLAND_DISPLAY
+Used by the TUI to recognise a Wayland session and select
+.BR wl-copy (1)
+for clipboard writes.
+.TP
+.B ESCDELAY
+Set internally to 25 ms to reduce Escape-key latency.
+.
+.SH EDITOR SETUP FOR GNOME SHORTCUTS
+Use the built-in launcher as a GNOME custom shortcut command:
+.PP
+.RS
+.nf
+~/.local/bin/clipstar --launcher
+.fi
+.RE
+.PP
+Shell startup files such as
+.I ~/.bashrc
+may not be read by a GNOME custom shortcut.
+To guarantee editor variables are passed into the terminal session, invoke the
+launcher with
+.BR env (1):
+.PP
+.RS
+.nf
+env VISUAL='emacsclient -c -a emacs' EDITOR='emacs' \\
+    /home/USER/.local/bin/clipstar --launcher
+.fi
+.RE
+.PP
+Session-wide variables may also be placed in
+.I ~/.config/environment.d/90-editor.conf
+and applied after a complete logout/login, but desktop inheritance varies.
+.
+.SH SYSTEMD
+A typical user unit runs:
+.PP
+.RS
+.nf
+ExecStart=%h/.local/bin/clipstar --daemon
+Restart=on-failure
+RestartSec=3
+.fi
+.RE
+.PP
+Enable it with:
+.PP
+.RS
+.nf
+systemctl --user daemon-reload
+systemctl --user enable --now clipstar.service
+.fi
+.RE
+.PP
+Restart the service after upgrading so the TUI and daemon use the same Unix
+socket protocol version.
+.
+.SH DEPENDENCIES
+.SS Build and linked runtime libraries
+.BR libncursesw ,
+.BR libsqlite3 ,
+.BR libX11 ,
+.BR libXfixes ,
+.BR libcurl ,
+and
+.BR libqrencode .
+The worker also uses POSIX threads.
+.
+.SS External runtime commands
+.TP
+.B xdg-open
+Open URLs, images, files, folders, and view-only TEXT fallback.
+.TP
+.B wl-copy
+Write clipboard content in Wayland sessions.
+.TP
+.B xclip
+Write clipboard content in X11 sessions.
+.TP
+.B notify-send
+Optional completion notification when the TUI is closed, and status/error alerts
+in
+.B \-\-launcher
+mode.
+.TP
+.B x-terminal-emulator
+Terminal emulator executed by
+.B \-\-launcher
+mode.
+.TP
+.B VISUAL / EDITOR command
+Optional monitored TEXT editor.
+.
+.SH NETWORK SERVICES
+.TP
+.B https://dpaste.com/api/v2/
+Used only after explicit Ctrl-G paste creation.
+.TP
+.B https://is.gd/create.php
+Used only after explicit Ctrl-G URL shortening.
+.PP
+Ctrl-R QR generation is local.
+.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Invalid argument, display/database failure, lock conflict, or another fatal
+startup error.
+.
+.SH SIGNALS
+The daemon handles
+.BR SIGINT ,
+.BR SIGTERM ,
+and
+.BR SIGHUP
+by stopping its event and worker loops, closing SQLite and X11 resources,
+removing the socket and lock, and exiting cleanly.
+.
+.SH SECURITY NOTES
+Clipboard history is stored without application-level encryption.
+Use full-disk encryption when clipboard confidentiality matters and clear
+sensitive entries when they are no longer needed.
+.PP
+Ctrl-G transmits selected data to third-party services.
+Ctrl-R is local.
+The Unix socket is user-private, but all local history remains readable to the
+user account and any process with equivalent access.
+.
+.SH SEE ALSO
+.BR xdg-open (1),
+.BR wl-copy (1),
+.BR xclip (1),
+.BR notify-send (1),
+.BR sqlite3 (1),
+.BR systemd.service (5),
+.BR environ (7)
+.
+.SH AUTHORS
+Ronan Neto
+.MT ronannetox@gmail.com
+.ME
+.
+.SH COPYRIGHT
+Copyright \(co 2026 Ronan Neto.
+.PP
+License: GNU General Public License version 3 or later.
+This is free software; you may change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
