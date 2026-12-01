@@ -89,7 +89,7 @@ install: $(BIN)
 	install -Dm644 ./data/clipstar.service $(SYSTEMD_USER_DIR)/clipstar.service
 	install -Dm644 ./data/clipstar.desktop $(APP_DIR)/clipstar.desktop
 	install -Dm644 ./data/clipstar.svg $(ICON_DIR)/clipstar.svg
-	install -Dm644 ./clipstar.1 $(MAN_DIR)/clipstar.1
+	install -Dm644 ./data/clipstar.1 $(MAN_DIR)/clipstar.1
 	install -Dm644 ./LICENSE $(LICENSE_DIR)/LICENSE
 	@echo "  → installed to $(PREFIX)"
 	@echo "  → enable daemon with: systemctl --user enable --now clipstar.service"

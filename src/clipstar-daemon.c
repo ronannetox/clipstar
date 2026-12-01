@@ -122,13 +122,20 @@ static void cs_sig_handler(int sig) {
 
 static char *cs_trim_ascii_in_place(char *s);
 static void cs_percent_decode(const char *src, char *out, size_t out_size);
+static char *cs_make_preview(int type, const char *text,
+                             const void *blob, size_t blob_len,
+                             const char *mime_type);
 
 #define CS_SHARE_PASTE_URL "https://dpaste.com/api/v2/"
-#define CS_SHARE_SHORTEN_URL "https://tinyurl.com/api-create.php"
+#define CS_SHARE_PASTE_FALLBACK_URL "https://dpaste.org/api/"
+#define CS_SHARE_SHORTEN_PRIMARY_URL "https://is.gd/create.php?format=simple&url="
+#define CS_SHARE_SHORTEN_FALLBACK1_URL "https://v.gd/create.php?format=simple&url="
+#define CS_SHARE_SHORTEN_FALLBACK2_URL "https://da.gd/s?url="
 #define CS_SHARE_EXPIRY_DAYS "7"
 #define CS_SHARE_EXPIRY_SECONDS (7LL * 24LL * 60LL * 60LL)
-#define CS_SHARE_CONNECT_TIMEOUT_MS 5000L
-#define CS_SHARE_TIMEOUT_MS 20000L
+#define CS_SHARE_EXPIRY_SECONDS_STR "604800"
+#define CS_SHARE_CONNECT_TIMEOUT_MS 3500L
+#define CS_SHARE_TIMEOUT_MS 10000L
 #define CS_SHARE_RESPONSE_MAX (64U * 1024U)
 
 typedef struct {
@@ -379,7 +386,7 @@ static void cs_share_deliver_result(sqlite3 *db, int64_t event_id,
         return;
     }
 
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 15; i++) {
         int64_t ack = cs_share_app_state_get_int64(db, "share_event_ack", 0);
         if (ack >= event_id) return;
 
@@ -389,7 +396,7 @@ static void cs_share_deliver_result(sqlite3 *db, int64_t event_id,
             return;
         }
 
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = 50 * 1000000L };
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * 1000000L };
         nanosleep(&ts, NULL);
     }
 }
@@ -402,18 +409,31 @@ static int cs_share_run_clipboard_command(char *const argv[],
     int pfd[2];
     if (pipe(pfd) < 0) return 0;
 
+    int devnull = open("/dev/null", O_WRONLY);
+
     posix_spawn_file_actions_t actions;
     int rc = posix_spawn_file_actions_init(&actions);
     if (rc != 0) {
+        if (devnull >= 0) close(devnull);
         close(pfd[0]);
         close(pfd[1]);
         return 0;
     }
 
-    if (posix_spawn_file_actions_adddup2(&actions, pfd[0], STDIN_FILENO) != 0 ||
-        posix_spawn_file_actions_addclose(&actions, pfd[0]) != 0 ||
-        posix_spawn_file_actions_addclose(&actions, pfd[1]) != 0) {
+    int actions_ok =
+        posix_spawn_file_actions_adddup2(&actions, pfd[0], STDIN_FILENO) == 0 &&
+        posix_spawn_file_actions_addclose(&actions, pfd[0]) == 0 &&
+        posix_spawn_file_actions_addclose(&actions, pfd[1]) == 0;
+    if (actions_ok && devnull >= 0) {
+        actions_ok =
+            posix_spawn_file_actions_adddup2(&actions, devnull, STDOUT_FILENO) == 0 &&
+            posix_spawn_file_actions_adddup2(&actions, devnull, STDERR_FILENO) == 0 &&
+            posix_spawn_file_actions_addclose(&actions, devnull) == 0;
+    }
+
+    if (!actions_ok) {
         posix_spawn_file_actions_destroy(&actions);
+        if (devnull >= 0) close(devnull);
         close(pfd[0]);
         close(pfd[1]);
         return 0;
@@ -422,6 +442,7 @@ static int cs_share_run_clipboard_command(char *const argv[],
     pid_t pid = -1;
     rc = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&actions);
+    if (devnull >= 0) close(devnull);
     close(pfd[0]);
 
     if (rc != 0) {
@@ -453,12 +474,16 @@ static int cs_share_clipboard_pipe_data(const void *data, size_t data_len,
             return 1;
     }
 
+    const char *xclip_target =
+        (strcmp(mime_type, "text/plain;charset=utf-8") == 0)
+            ? "UTF8_STRING"
+            : mime_type;
     char *const xclip_argv[] = {
         (char *)"xclip",
         (char *)"-selection",
         (char *)"clipboard",
         (char *)"-target",
-        (char *)mime_type,
+        (char *)xclip_target,
         NULL,
     };
     return cs_share_run_clipboard_command(xclip_argv, data, data_len);
@@ -470,23 +495,84 @@ static int cs_share_clipboard_pipe(const char *text) {
                                         "text/plain;charset=utf-8");
 }
 
-static int64_t cs_share_find_text_clip_id(sqlite3 *db, const char *text) {
+static int64_t cs_share_store_generated_text_clip(sqlite3 *db,
+                                                  const char *text,
+                                                  int64_t expires_at,
+                                                  int is_multi_url) {
     if (!db || !text || !text[0]) return -1;
 
-    sqlite3_stmt *stmt = NULL;
+    int type = is_multi_url ? CS_TYPE_MULTI : CS_TYPE_URL;
+    const char *mime_type = is_multi_url
+        ? CS_MIME_MULTI_URL
+        : "text/plain;charset=utf-8";
+    int64_t now = (int64_t)time(NULL);
     int64_t clip_id = -1;
-    if (sqlite3_prepare_v2(db,
-        "SELECT id FROM clips "
-        "WHERE text = ? AND type IN (?, ?) "
-        "ORDER BY timestamp DESC, id DESC LIMIT 1;",
-        -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, text, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(stmt, 2, CS_TYPE_URL);
-        sqlite3_bind_int(stmt, 3, CS_TYPE_MULTI);
-        if (sqlite3_step(stmt) == SQLITE_ROW)
-            clip_id = sqlite3_column_int64(stmt, 0);
+
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK)
+        return -1;
+
+    sqlite3_stmt *stmt = NULL;
+    int updated = 0;
+    const char *sql_upd =
+        "UPDATE clips SET timestamp = ?, generated = 1, "
+        "expires_at = CASE WHEN ? > 0 THEN ? ELSE expires_at END "
+        "WHERE type = ? AND text = ?;";
+    if (sqlite3_prepare_v2(db, sql_upd, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, now);
+        sqlite3_bind_int64(stmt, 2, expires_at);
+        sqlite3_bind_int64(stmt, 3, expires_at);
+        sqlite3_bind_int(stmt, 4, type);
+        sqlite3_bind_text(stmt, 5, text, -1, SQLITE_STATIC);
+        if (sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) > 0)
+            updated = 1;
         sqlite3_finalize(stmt);
     }
+
+    if (updated) {
+        stmt = NULL;
+        if (sqlite3_prepare_v2(db,
+            "SELECT id FROM clips WHERE type = ? AND text = ? "
+            "ORDER BY timestamp DESC, id DESC LIMIT 1;",
+            -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int(stmt, 1, type);
+            sqlite3_bind_text(stmt, 2, text, -1, SQLITE_STATIC);
+            if (sqlite3_step(stmt) == SQLITE_ROW)
+                clip_id = sqlite3_column_int64(stmt, 0);
+            sqlite3_finalize(stmt);
+        }
+    } else {
+        char *preview = cs_make_preview(type, text, NULL, 0, mime_type);
+        stmt = NULL;
+        const char *sql_ins =
+            "INSERT INTO clips(type,text,blob,mime_type,preview,timestamp,"
+            "starred,generated,expires_at) VALUES(?,?,NULL,?,?,?,0,1,?);";
+        if (sqlite3_prepare_v2(db, sql_ins, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int(stmt, 1, type);
+            sqlite3_bind_text(stmt, 2, text, -1, SQLITE_STATIC);
+            sqlite3_bind_text(stmt, 3, mime_type, -1, SQLITE_STATIC);
+            sqlite3_bind_text(stmt, 4, preview ? preview : text,
+                              -1, SQLITE_STATIC);
+            sqlite3_bind_int64(stmt, 5, now);
+            sqlite3_bind_int64(stmt, 6, expires_at);
+            if (sqlite3_step(stmt) == SQLITE_DONE)
+                clip_id = sqlite3_last_insert_rowid(db);
+            sqlite3_finalize(stmt);
+        }
+        free(preview);
+    }
+
+    if (clip_id > 0)
+        cs_db_set_active_clip_id(db, clip_id);
+
+    if (clip_id > 0) {
+        if (sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
+            sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return -1;
+        }
+    } else {
+        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    }
+
     return clip_id;
 }
 
@@ -510,33 +596,6 @@ static int64_t cs_share_find_image_clip_id(sqlite3 *db,
         sqlite3_finalize(stmt);
     }
     return clip_id;
-}
-
-static int64_t cs_share_wait_for_text_clip(sqlite3 *db, const char *text,
-                                           int timeout_ms) {
-    int64_t candidate = -1;
-    int64_t deadline = 0;
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    deadline = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 + timeout_ms;
-
-    for (;;) {
-        candidate = cs_share_find_text_clip_id(db, text);
-        if (candidate > 0 && cs_db_get_active_clip_id(db) == candidate)
-            return candidate;
-
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        int64_t current = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-        if (current >= deadline)
-            break;
-
-        struct timespec delay = { .tv_sec = 0, .tv_nsec = 25 * 1000000L };
-        nanosleep(&delay, NULL);
-    }
-
-    /* If the user copied something else during the operation, the generated
-       item can already be stored without remaining the active clipboard. */
-    return candidate;
 }
 
 static int64_t cs_share_wait_for_image_clip(sqlite3 *db,
@@ -678,11 +737,19 @@ static void cs_share_configure_curl(CURL *curl, CsShareHttpResponse *response,
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS,
                      CS_SHARE_CONNECT_TIMEOUT_MS);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, CS_SHARE_TIMEOUT_MS);
+    curl_easy_setopt(curl, CURLOPT_DNS_CACHE_TIMEOUT, 300L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(curl, CURLOPT_TCP_NODELAY, 1L);
+#if LIBCURL_VERSION_NUM >= 0x073B00
+    curl_easy_setopt(curl, CURLOPT_HAPPY_EYEBALLS_TIMEOUT_MS, 100L);
+#endif
+#if LIBCURL_VERSION_NUM >= 0x074100
+    curl_easy_setopt(curl, CURLOPT_MAXAGE_CONN, 30L);
+#endif
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, cs_share_write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, response);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, cs_share_header_callback);
@@ -699,51 +766,140 @@ static void cs_share_configure_curl(CURL *curl, CsShareHttpResponse *response,
 #endif
 }
 
-static char *cs_share_create_paste(CURL *curl, const char *text,
-                                   int64_t *expires_at_out,
-                                   char *error_message,
-                                   size_t error_message_size) {
+static char *cs_share_create_paste_via(CURL *curl, const char *endpoint,
+                                       const char *expiry_field,
+                                       const char *expiry_value,
+                                       const char *extra_field,
+                                       const char *extra_value,
+                                       const char *text,
+                                       int64_t *expires_at_out,
+                                       CURLcode *curl_result_out,
+                                       long *http_code_out,
+                                       char *error_message,
+                                       size_t error_message_size) {
+    if (curl_result_out) *curl_result_out = CURLE_OK;
+    if (http_code_out) *http_code_out = 0;
+
     CsShareHttpResponse response = {0};
     char curl_error[CURL_ERROR_SIZE];
     cs_share_configure_curl(curl, &response, curl_error);
-    curl_easy_setopt(curl, CURLOPT_URL, CS_SHARE_PASTE_URL);
+    curl_easy_setopt(curl, CURLOPT_URL, endpoint);
 
-    curl_mime *mime = curl_mime_init(curl);
-    if (!mime) {
-        snprintf(error_message, error_message_size,
-                 "Cannot create paste: insufficient memory.");
-        return NULL;
+    struct curl_slist *headers = curl_slist_append(NULL, "Expect:");
+    if (headers)
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+
+    size_t text_len = strlen(text);
+    char *form_body = NULL;
+    curl_mime *mime = NULL;
+
+    if (text_len <= 256U * 1024U) {
+        char *escaped = curl_easy_escape(curl, text, (int)text_len);
+        if (!escaped) {
+            if (headers) curl_slist_free_all(headers);
+            snprintf(error_message, error_message_size,
+                     "Cannot create paste: insufficient memory.");
+            return NULL;
+        }
+
+        size_t body_cap = strlen("content=") + strlen(escaped) +
+                          1 + strlen(expiry_field) + 1 + strlen(expiry_value) +
+                          (extra_field && extra_value
+                               ? 1 + strlen(extra_field) + 1 + strlen(extra_value)
+                               : 0) +
+                          1;
+        form_body = malloc(body_cap);
+        if (!form_body) {
+            curl_free(escaped);
+            if (headers) curl_slist_free_all(headers);
+            snprintf(error_message, error_message_size,
+                     "Cannot create paste request: insufficient memory.");
+            return NULL;
+        }
+
+        int written;
+        if (extra_field && extra_value) {
+            written = snprintf(form_body, body_cap,
+                               "content=%s&%s=%s&%s=%s",
+                               escaped, expiry_field, expiry_value,
+                               extra_field, extra_value);
+        } else {
+            written = snprintf(form_body, body_cap,
+                               "content=%s&%s=%s",
+                               escaped, expiry_field, expiry_value);
+        }
+        curl_free(escaped);
+
+        if (written < 0 || (size_t)written >= body_cap) {
+            free(form_body);
+            if (headers) curl_slist_free_all(headers);
+            snprintf(error_message, error_message_size,
+                     "Cannot prepare paste request.");
+            return NULL;
+        }
+
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, form_body);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE,
+                         (curl_off_t)written);
+    } else {
+        mime = curl_mime_init(curl);
+        if (!mime) {
+            if (headers) curl_slist_free_all(headers);
+            snprintf(error_message, error_message_size,
+                     "Cannot create paste: insufficient memory.");
+            return NULL;
+        }
+
+        curl_mimepart *part = curl_mime_addpart(mime);
+        if (!part ||
+            curl_mime_name(part, "content") != CURLE_OK ||
+            curl_mime_data(part, text, text_len) != CURLE_OK) {
+            curl_mime_free(mime);
+            if (headers) curl_slist_free_all(headers);
+            snprintf(error_message, error_message_size,
+                     "Cannot create paste request: insufficient memory.");
+            return NULL;
+        }
+
+        part = curl_mime_addpart(mime);
+        if (!part ||
+            curl_mime_name(part, expiry_field) != CURLE_OK ||
+            curl_mime_data(part, expiry_value,
+                           CURL_ZERO_TERMINATED) != CURLE_OK) {
+            curl_mime_free(mime);
+            if (headers) curl_slist_free_all(headers);
+            snprintf(error_message, error_message_size,
+                     "Cannot create paste request: insufficient memory.");
+            return NULL;
+        }
+
+        if (extra_field && extra_value) {
+            part = curl_mime_addpart(mime);
+            if (!part ||
+                curl_mime_name(part, extra_field) != CURLE_OK ||
+                curl_mime_data(part, extra_value,
+                               CURL_ZERO_TERMINATED) != CURLE_OK) {
+                curl_mime_free(mime);
+                if (headers) curl_slist_free_all(headers);
+                snprintf(error_message, error_message_size,
+                         "Cannot create paste request: insufficient memory.");
+                return NULL;
+            }
+        }
+
+        curl_easy_setopt(curl, CURLOPT_MIMEPOST, mime);
     }
-
-    curl_mimepart *part = curl_mime_addpart(mime);
-    if (!part ||
-        curl_mime_name(part, "content") != CURLE_OK ||
-        curl_mime_data(part, text, CURL_ZERO_TERMINATED) != CURLE_OK) {
-        curl_mime_free(mime);
-        snprintf(error_message, error_message_size,
-                 "Cannot create paste request: insufficient memory.");
-        return NULL;
-    }
-
-    part = curl_mime_addpart(mime);
-    if (!part ||
-        curl_mime_name(part, "expiry_days") != CURLE_OK ||
-        curl_mime_data(part, CS_SHARE_EXPIRY_DAYS,
-                       CURL_ZERO_TERMINATED) != CURLE_OK) {
-        curl_mime_free(mime);
-        snprintf(error_message, error_message_size,
-                 "Cannot create paste request: insufficient memory.");
-        return NULL;
-    }
-
-    curl_easy_setopt(curl, CURLOPT_MIMEPOST, mime);
 
     CURLcode result = curl_easy_perform(curl);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
+    if (curl_result_out) *curl_result_out = result;
+    if (http_code_out) *http_code_out = http_code;
+
     char *url = NULL;
-    if (result == CURLE_OK && http_code == 201) {
+    if (result == CURLE_OK && (http_code == 201 || http_code == 200)) {
         if (response.location[0])
             url = cs_share_trim_url_alloc(response.location);
         if (!url && response.data)
@@ -763,15 +919,56 @@ static char *cs_share_create_paste(CURL *curl, const char *text,
             snprintf(error_message, error_message_size,
                      "Paste upload failed: %.150s",
                      curl_error[0] ? curl_error : curl_easy_strerror(result));
+        } else if (http_code == 413) {
+            snprintf(error_message, error_message_size,
+                     "Paste upload failed: content is too large for the paste service.");
         } else {
             snprintf(error_message, error_message_size,
                      "Paste service returned HTTP %ld.", http_code);
         }
     }
 
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);
     curl_easy_setopt(curl, CURLOPT_MIMEPOST, NULL);
-    curl_mime_free(mime);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, NULL);
+    if (headers) curl_slist_free_all(headers);
+    if (mime) curl_mime_free(mime);
+    free(form_body);
     cs_share_response_reset(&response);
+    return url;
+}
+
+static char *cs_share_create_paste(CURL *curl, const char *text,
+                                   int64_t *expires_at_out,
+                                   char *error_message,
+                                   size_t error_message_size) {
+    CURLcode curl_result = CURLE_OK;
+    long http_code = 0;
+
+    char *url = cs_share_create_paste_via(
+        curl, CS_SHARE_PASTE_URL,
+        "expiry_days", CS_SHARE_EXPIRY_DAYS,
+        NULL, NULL,
+        text, expires_at_out,
+        &curl_result, &http_code,
+        error_message, error_message_size);
+    if (url) return url;
+
+    int retryable = (curl_result != CURLE_OK) ||
+                    http_code == 404 || http_code == 429 || http_code >= 500;
+    if (!retryable || !g_running || atomic_load(&g_share_stopping))
+        return NULL;
+
+    char fallback_error[CS_SHARE_MESSAGE_LEN] = {0};
+    url = cs_share_create_paste_via(
+        curl, CS_SHARE_PASTE_FALLBACK_URL,
+        "expires", CS_SHARE_EXPIRY_SECONDS_STR,
+        "format", "url",
+        text, expires_at_out,
+        &curl_result, &http_code,
+        fallback_error, sizeof(fallback_error));
+    if (!url && !error_message[0] && fallback_error[0])
+        snprintf(error_message, error_message_size, "%s", fallback_error);
     return url;
 }
 
@@ -815,7 +1012,30 @@ static int cs_share_url_is_our_short_link(const char *url) {
 
     return (host_len == 5 && strncasecmp(host, "is.gd", 5) == 0) ||
            (host_len == 4 && strncasecmp(host, "v.gd", 4) == 0) ||
+           (host_len == 5 && strncasecmp(host, "da.gd", 5) == 0) ||
            (host_len == 11 && strncasecmp(host, "tinyurl.com", 11) == 0);
+}
+
+static int cs_share_is_http_url(const char *url) {
+    return url &&
+           (strncasecmp(url, "http://", 7) == 0 ||
+            strncasecmp(url, "https://", 8) == 0);
+}
+
+static int cs_share_shortener_error_is_retryable(CURLcode result,
+                                                 long http_code,
+                                                 const char *response_text) {
+    if (result != CURLE_OK)
+        return 1;
+    if (http_code == 404 || http_code == 429 || http_code >= 500)
+        return 1;
+    if (response_text &&
+        (cs_share_contains_case_insensitive(response_text, "rate limit") ||
+         cs_share_contains_case_insensitive(response_text, "too many") ||
+         cs_share_contains_case_insensitive(response_text, "unavailable") ||
+         cs_share_contains_case_insensitive(response_text, "maintenance")))
+        return 1;
+    return 0;
 }
 
 static void cs_share_format_shortener_error(const char *response_text,
@@ -839,7 +1059,7 @@ static void cs_share_format_shortener_error(const char *response_text,
         cs_share_contains_case_insensitive(message, "redirect site")) {
         snprintf(error_message, error_message_size,
                  "This URL already appears to be shortened. Use its original destination instead.");
-    } else if (http_code == 502 ||
+    } else if (http_code == 429 || http_code == 502 ||
                cs_share_contains_case_insensitive(message, "rate limit") ||
                cs_share_contains_case_insensitive(message, "too many")) {
         snprintf(error_message, error_message_size,
@@ -864,15 +1084,23 @@ static void cs_share_format_shortener_error(const char *response_text,
 static char *cs_share_shorten_url(CURL *curl, const char *input_url,
                                   char *error_message,
                                   size_t error_message_size) {
+    if (!cs_is_valid_url_line(input_url)) {
+        snprintf(error_message, error_message_size,
+                 "Short links can only be created for valid URL items.");
+        return NULL;
+    }
+
+    if (!cs_share_is_http_url(input_url)) {
+        snprintf(error_message, error_message_size,
+                 "Only http:// and https:// URLs can be shortened.");
+        return NULL;
+    }
+
     if (cs_share_url_is_our_short_link(input_url)) {
         snprintf(error_message, error_message_size,
                  "This URL is already shortened. There is nothing else to shorten.");
         return NULL;
     }
-
-    CsShareHttpResponse response = {0};
-    char curl_error[CURL_ERROR_SIZE];
-    cs_share_configure_curl(curl, &response, curl_error);
 
     char *escaped = curl_easy_escape(curl, input_url, 0);
     if (!escaped) {
@@ -881,29 +1109,49 @@ static char *cs_share_shorten_url(CURL *curl, const char *input_url,
         return NULL;
     }
 
-    size_t url_len = strlen(CS_SHARE_SHORTEN_URL) + strlen("?url=") +
-                     strlen(escaped) + 1;
-    char *full_url = malloc(url_len);
-    if (!full_url) {
-        curl_free(escaped);
-        snprintf(error_message, error_message_size,
-                 "Cannot shorten URL: insufficient memory.");
-        return NULL;
-    }
-    snprintf(full_url, url_len, "%s?url=%s", CS_SHARE_SHORTEN_URL, escaped);
-    curl_free(escaped);
-
-    curl_easy_setopt(curl, CURLOPT_URL, full_url);
-
-    CURLcode result = curl_easy_perform(curl);
-    long http_code = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    static const char *const shortener_prefixes[] = {
+        CS_SHARE_SHORTEN_PRIMARY_URL,
+        CS_SHARE_SHORTEN_FALLBACK1_URL,
+        CS_SHARE_SHORTEN_FALLBACK2_URL,
+    };
 
     char *url = NULL;
-    if (result == CURLE_OK && http_code == 200)
-        url = cs_share_trim_url_alloc(response.data);
+    size_t escaped_len = strlen(escaped);
 
-    if (!url) {
+    for (size_t i = 0;
+         i < sizeof(shortener_prefixes) / sizeof(shortener_prefixes[0]);
+         i++) {
+        if (!g_running || atomic_load(&g_share_stopping))
+            break;
+
+        const char *prefix = shortener_prefixes[i];
+        size_t url_len = strlen(prefix) + escaped_len + 1;
+        char *full_url = malloc(url_len);
+        if (!full_url) {
+            snprintf(error_message, error_message_size,
+                     "Cannot shorten URL: insufficient memory.");
+            break;
+        }
+        snprintf(full_url, url_len, "%s%s", prefix, escaped);
+
+        CsShareHttpResponse response = {0};
+        char curl_error[CURL_ERROR_SIZE];
+        cs_share_configure_curl(curl, &response, curl_error);
+        curl_easy_setopt(curl, CURLOPT_URL, full_url);
+
+        CURLcode result = curl_easy_perform(curl);
+        long http_code = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+
+        if (result == CURLE_OK && http_code == 200)
+            url = cs_share_trim_url_alloc(response.data);
+
+        if (url) {
+            free(full_url);
+            cs_share_response_reset(&response);
+            break;
+        }
+
         if (result != CURLE_OK) {
             snprintf(error_message, error_message_size,
                      "URL shortening failed: %.148s",
@@ -913,10 +1161,18 @@ static char *cs_share_shorten_url(CURL *curl, const char *input_url,
                                             error_message,
                                             error_message_size);
         }
+
+        int retryable = cs_share_shortener_error_is_retryable(
+            result, http_code, response.data);
+
+        free(full_url);
+        cs_share_response_reset(&response);
+
+        if (!retryable)
+            break;
     }
 
-    free(full_url);
-    cs_share_response_reset(&response);
+    curl_free(escaped);
     return url;
 }
 
@@ -1400,15 +1656,25 @@ static char *cs_share_shorten_all(CURL *curl, const CsShareInput *input,
     size_t capacity = 0;
 
     for (size_t i = 0; i < input->url_count; i++) {
+        if (!g_running || atomic_load(&g_share_stopping)) {
+            free(result);
+            return NULL;
+        }
+
         char one_error[CS_SHARE_MESSAGE_LEN] = {0};
         char *short_url = cs_share_shorten_url(curl, input->urls[i],
                                                one_error,
                                                sizeof(one_error));
         if (!short_url) {
-            snprintf(error_message, error_message_size,
-                     "URL %zu/%zu failed: %.130s",
-                     i + 1, input->url_count,
-                     one_error[0] ? one_error : "unknown error");
+            if (input->url_count == 1) {
+                snprintf(error_message, error_message_size, "%s",
+                         one_error[0] ? one_error : "URL shortening failed.");
+            } else {
+                snprintf(error_message, error_message_size,
+                         "URL %zu/%zu failed: %.130s",
+                         i + 1, input->url_count,
+                         one_error[0] ? one_error : "unknown error");
+            }
             free(result);
             return NULL;
         }
@@ -1547,8 +1813,8 @@ static void *cs_share_worker_main(void *userdata) {
                              "Link created, but its clipstar metadata could not be saved.");
                 } else if (cs_share_clipboard_pipe(result_text)) {
                     success = 1;
-                    result_clip_id = cs_share_wait_for_text_clip(
-                        db, result_text, 3000);
+                    result_clip_id = cs_share_store_generated_text_clip(
+                        db, result_text, expires_at, is_multi_url);
                     if (result_clip_id <= 0) {
                         snprintf(final_message, sizeof(final_message),
                                  "Link ready and copied; its history item is still synchronizing.");
@@ -3185,6 +3451,12 @@ static void cs_process_clipboard(void) {
             }
         } else {
             Atom text_target = CS_ATOM_UTF8_STRING;
+            if (!cs_targets_contain(targets, n_targets, CS_ATOM_UTF8_STRING)) {
+                if (cs_targets_contain(targets, n_targets, CS_ATOM_TEXT_PLAIN_UTF8))
+                    text_target = CS_ATOM_TEXT_PLAIN_UTF8;
+                else if (cs_targets_contain(targets, n_targets, CS_ATOM_TEXT_PLAIN))
+                    text_target = CS_ATOM_TEXT_PLAIN;
+            }
             size_t len = 0;
             unsigned char *data = cs_request_target(text_target, &len);
             if (data && len > 0) {

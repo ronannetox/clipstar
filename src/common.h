@@ -27,7 +27,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CLIPSTAR_VERSION "1.0.1035"
+#define CLIPSTAR_VERSION "1.0.1049"
 
 #define CS_MAX_HISTORY  5000
 

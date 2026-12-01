@@ -8,7 +8,7 @@
 
 `clipstar` is distributed as one executable with three operating modes: a lightweight background daemon (`--daemon`) that watches the clipboard, an ncurses TUI that lets you browse, search, edit, share, and restore previous clipboard items, and a built-in single-instance launcher (`--launcher`) for desktop entries and keyboard shortcuts.
 
-**Documented version: 1.0.1025**
+**Documented version: 1.0.1049**
 
 </div>
 
@@ -229,7 +229,7 @@ Sharing requests are sent to the running daemon through `/run/user/$UID/clipstar
 
 When a generated result contains several URLs, clipstar stores it as a URL MULTI item after the daemon observes the clipboard change.
 
-The shortener rejects known is.gd/v.gd links before sending a request and maps common invalid-URL, already-shortened, rate-limit, and service-outage responses to readable status messages.
+The shortener uses `is.gd` as primary (with automatic fallback to `v.gd` and `da.gd` on transient errors or rate limits), rejects already-shortened links before sending a request, restricts shortening strictly to `http://` and `https://` URL items, and maps common invalid-URL, already-shortened, rate-limit, and service-outage responses to readable status messages. Paste creation uses `dpaste.com` as primary with automatic fallback to `dpaste.org`.
 
 ### Generate an SVG QR code with `Ctrl-R`
 
@@ -668,7 +668,7 @@ Important compile-time constants include:
 
 | Constant | Default | Description |
 |---|---:|---|
-| `CLIPSTAR_VERSION` | `1.0.1025` | Program and IPC version label |
+| `CLIPSTAR_VERSION` | `1.0.1049` | Program and IPC version label |
 | `CS_MAX_HISTORY` | `5000` | Maximum ordinary unpinned history and selection capacity |
 | `CS_PREVIEW_LEN` | `4096` | Maximum preview bytes |
 | `CS_SHARE_PROTOCOL_VERSION` | `5` | TUI/daemon socket protocol |
@@ -691,8 +691,8 @@ Important compile-time constants include:
 | `CS_MAX_IMG_LEN` | `32 MiB` | Maximum stored image payload |
 | `CS_POLL_MS` | `250 ms` | Polling fallback when XFixes is unavailable |
 | `CS_EXPIRY_CLEANUP_INTERVAL_SEC` | `5 s` | Generated-link cleanup interval |
-| `CS_SHARE_CONNECT_TIMEOUT_MS` | `5000 ms` | Sharing connection timeout |
-| `CS_SHARE_TIMEOUT_MS` | `20000 ms` | Total sharing request timeout |
+| `CS_SHARE_CONNECT_TIMEOUT_MS` | `3500 ms` | Sharing connection timeout |
+| `CS_SHARE_TIMEOUT_MS` | `10000 ms` | Total sharing request timeout |
 | `CS_SHARE_COMBINED_MAX` | `32 MiB` | Maximum combined content for a background share/QR job |
 
 ---

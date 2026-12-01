@@ -1,4 +1,4 @@
-.TH CLIPSTAR 1 "June 2026" "clipstar 1.0.1025" "User Commands"
+.TH CLIPSTAR 1 "December 2026" "clipstar 1.0.1049" "User Commands"
 .
 .SH NAME
 clipstar \- ncurses clipboard history manager, background watcher, sharing client, and QR generator
@@ -471,7 +471,28 @@ link.
 Shorten only the URL under the cursor.
 .PP
 IMAGE and FILE/FOLDER content are not shareable.
-Known is.gd and v.gd links are rejected before a network request.
+URL shortening is restricted to
+.B http://
+and
+.B https://
+URL items and uses
+.BR is.gd
+as primary with automatic fallback to
+.BR v.gd
+and
+.BR da.gd
+on transient failures or rate limits.
+Known
+.BR is.gd ,
+.BR v.gd ,
+.BR da.gd ,
+and
+.BR tinyurl.com
+links are rejected before a network request.
+Paste creation uses
+.BR dpaste.com
+as primary with automatic fallback to
+.BR dpaste.org .
 Common already-shortened, invalid-URL, rate-limit, and outage responses are
 converted to readable messages.
 .PP
