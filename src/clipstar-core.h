@@ -58,8 +58,8 @@ typedef struct {
     int      preview_cp_len;
     uint32_t mime_cp_off;
     int      mime_cp_len;
-    uint32_t id_cps[24];
-    int      id_cp_len;
+    char     id_str[24];
+    int      id_str_len;
 } CsCachedClip;
 
 typedef struct {
@@ -71,8 +71,14 @@ typedef struct {
     int           all_count;
     int           all_cap;
 
-    /* Contiguous arena of pre-lowercased UTF-32 codepoints for all_clips */
+    /* Contiguous arenas for all_clips:
+     * - cp_arena: accent-folded lowercase UTF-32 codepoints (fast matching)
+     * - cp_lower_arena: lowercase UTF-32 codepoints WITH accents preserved
+     * - cp_bonus_arena: precomputed per-position boundary bonuses (incl. CamelCase)
+     */
     uint32_t     *cp_arena;
+    uint32_t     *cp_lower_arena;
+    uint8_t      *cp_bonus_arena;
     size_t        cp_arena_len;
     size_t        cp_arena_cap;
 

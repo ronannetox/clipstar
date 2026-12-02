@@ -465,12 +465,22 @@ static void draw_list(WINDOW *win, int rows, int cols) {
         int preview_cols = cols - preview_x - 1;
         if (preview_cols > 0) {
             if (c->type == CS_TYPE_IMAGE) {
-                char img_label[256];
+                char img_label[512];
                 snprintf(img_label, sizeof(img_label), "%s  [%s]", 
                          (c->preview && c->preview[0]) ? c->preview : "Copied image",
                          c->mime_type[0] ? c->mime_type : "binary");
-                
-                mvwaddstr_trunc(win, y, preview_x, img_label, preview_cols);
+
+                if (g_search_query[0] && c->match_count > 0) {
+                    attr_t base = (attr_t)(selected
+                        ? (COLOR_PAIR(CP_SELECTED) | A_BOLD)
+                        : COLOR_PAIR(CP_NORMAL));
+                    mvwaddstr_trunc_highlight(
+                        win, y, preview_x, img_label, preview_cols,
+                        base,
+                        c->match_pos, c->match_len, c->match_count);
+                } else {
+                    mvwaddstr_trunc(win, y, preview_x, img_label, preview_cols);
+                }
             } else {
                 if (g_search_query[0] && c->match_count > 0) {
                     attr_t base = (attr_t)(selected
@@ -939,6 +949,10 @@ static const char *const cs_help_search_lines[] = {
     "  Shift-Up / Shift-Down        Extend result selection",
     "  Shift-Home / Shift-End       Select to first or last result",
     "  Ctrl-click                   Toggle one result",
+    "",
+    "Query filters",
+    "  url:<query>                  Search URLs only (URLs excluded by default)",
+    "  term1 term2                  Match all terms in any order",
     "",
     "Query editing",
     "  Left / Right, Ctrl-B / Ctrl-F  Move insertion cursor",

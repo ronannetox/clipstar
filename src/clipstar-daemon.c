@@ -2748,7 +2748,15 @@ static char *cs_make_preview(int type, const char *text,
 	        snprintf(size_str, sizeof(size_str), "%.1f MB",
 			 blob_len / (1024.0 * 1024.0));
 
-	    snprintf(buf, sizeof(buf), "%s — %s", label, size_str);
+	    time_t now_t = time(NULL);
+	    struct tm tm_now;
+	    char dt_str[32] = {0};
+	    if (localtime_r(&now_t, &tm_now) &&
+	        strftime(dt_str, sizeof(dt_str), "%Y-%m-%d %H:%M:%S", &tm_now) > 0) {
+	        snprintf(buf, sizeof(buf), "%s — %s — %s", label, size_str, dt_str);
+	    } else {
+	        snprintf(buf, sizeof(buf), "%s — %s", label, size_str);
+	    }
 	    return strdup(buf);
 	}
 	  

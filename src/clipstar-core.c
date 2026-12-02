@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -147,11 +148,15 @@ void cs_core_close(CsCore *core) {
     cs_core_free_cached_strings(core);
     free(core->all_clips);
     free(core->cp_arena);
+    free(core->cp_lower_arena);
+    free(core->cp_bonus_arena);
     free(core->view);
 
     core->all_clips = NULL;
     core->all_cap = 0;
     core->cp_arena = NULL;
+    core->cp_lower_arena = NULL;
+    core->cp_bonus_arena = NULL;
     core->cp_arena_cap = 0;
     core->view = NULL;
     core->view_count = 0;
@@ -323,6 +328,19 @@ static inline uint32_t utf8_decode(const unsigned char **p, size_t len) {
     return cp;
 }
 
+static inline int cp_is_upper(uint32_t cp) {
+    if (cp >= 'A' && cp <= 'Z')           return 1;
+    if (cp >= 0xC0 && cp <= 0xD6)         return 1;
+    if (cp >= 0xD8 && cp <= 0xDE)         return 1;
+    if (cp >= 0x0100 && cp <= 0x012E && (cp & 1) == 0) return 1;
+    if (cp >= 0x0130 && cp <= 0x0136 && (cp & 1) == 0) return 1;
+    if (cp >= 0x0139 && cp <= 0x0148 && (cp & 1) == 1) return 1;
+    if (cp >= 0x014A && cp <= 0x0177 && (cp & 1) == 0) return 1;
+    if (cp == 0x0178) return 1;
+    if (cp >= 0x0179 && cp <= 0x017E && (cp & 1) == 1) return 1;
+    return 0;
+}
+
 static inline uint32_t cp_tolower(uint32_t cp) {
     if (cp < 0x80) {
         return (cp >= 'A' && cp <= 'Z') ? cp + 32 : cp;
@@ -338,21 +356,140 @@ static inline uint32_t cp_tolower(uint32_t cp) {
     return cp;
 }
 
-static int utf8_to_cps_n(const char *src, size_t src_len, uint32_t *out, int cap) {
-    if (!out || cap <= 0) return 0;
+static inline uint32_t cp_fold_diacritic(uint32_t lower_cp) {
+    if (lower_cp < 0x80) return lower_cp;
+    switch (lower_cp) {
+        case 0x00E0: case 0x00E1: case 0x00E2: case 0x00E3: case 0x00E4: case 0x00E5:
+        case 0x0101: case 0x0103: case 0x0105:
+            return 'a';
+        case 0x00E7: case 0x0107: case 0x0109: case 0x010B: case 0x010D:
+            return 'c';
+        case 0x010F: case 0x0111:
+            return 'd';
+        case 0x00E8: case 0x00E9: case 0x00EA: case 0x00EB:
+        case 0x0113: case 0x0115: case 0x0117: case 0x0119: case 0x011B:
+            return 'e';
+        case 0x011D: case 0x011F: case 0x0121: case 0x0123:
+            return 'g';
+        case 0x00EC: case 0x00ED: case 0x00EE: case 0x00EF:
+        case 0x0129: case 0x012B: case 0x012D: case 0x012F: case 0x0131:
+            return 'i';
+        case 0x013A: case 0x013C: case 0x013E: case 0x0140: case 0x0142:
+            return 'l';
+        case 0x00F1: case 0x0144: case 0x0146: case 0x0148:
+            return 'n';
+        case 0x00F2: case 0x00F3: case 0x00F4: case 0x00F5: case 0x00F6: case 0x00F8:
+        case 0x014D: case 0x014F: case 0x0151:
+            return 'o';
+        case 0x0155: case 0x0157: case 0x0159:
+            return 'r';
+        case 0x015B: case 0x015D: case 0x015F: case 0x0161:
+            return 's';
+        case 0x0163: case 0x0165:
+            return 't';
+        case 0x00F9: case 0x00FA: case 0x00FB: case 0x00FC:
+        case 0x0169: case 0x016B: case 0x016D: case 0x016F: case 0x0171: case 0x0173:
+            return 'u';
+        case 0x00FD: case 0x00FF: case 0x0177:
+            return 'y';
+        case 0x017A: case 0x017C: case 0x017E:
+            return 'z';
+        default:
+            return lower_cp;
+    }
+}
+
+typedef enum {
+    CS_CC_WHITE = 0,
+    CS_CC_PATH,
+    CS_CC_DELIM,
+    CS_CC_LOWER,
+    CS_CC_UPPER,
+    CS_CC_DIGIT
+} CsCharClass;
+
+static inline CsCharClass cp_char_class(uint32_t raw_cp, uint32_t folded_cp) {
+    if (folded_cp == ' ' || folded_cp == '\t' || folded_cp == '\n' || folded_cp == '\r')
+        return CS_CC_WHITE;
+    if (folded_cp == '/' || folded_cp == '\\' || folded_cp == ':' ||
+        folded_cp == '?' || folded_cp == '&'  || folded_cp == '=' || folded_cp == '#')
+        return CS_CC_PATH;
+    if (folded_cp >= '0' && folded_cp <= '9')
+        return CS_CC_DIGIT;
+    if ((folded_cp >= 'a' && folded_cp <= 'z') || folded_cp >= 0x80) {
+        return cp_is_upper(raw_cp) ? CS_CC_UPPER : CS_CC_LOWER;
+    }
+    return CS_CC_DELIM;
+}
+
+static inline int cp_is_alnum(uint32_t folded_cp) {
+    return (folded_cp >= 'a' && folded_cp <= 'z') ||
+           (folded_cp >= '0' && folded_cp <= '9') ||
+           folded_cp >= 0x80;
+}
+
+#define CS_SCORE_MATCH         16
+#define CS_BONUS_START         48
+#define CS_BONUS_SPACE         36
+#define CS_BONUS_PATH          34
+#define CS_BONUS_DELIM         30
+#define CS_BONUS_CAMEL         26
+#define CS_BONUS_DIGIT         20
+#define CS_BONUS_CONSECUTIVE   40
+#define CS_BONUS_ACCENT_EXACT   6
+#define CS_PENALTY_GAP_START  -12
+#define CS_PENALTY_GAP_EXT     -2
+#define CS_BONUS_RIGHT_BOUND   60
+
+#define CS_DP_MAX_NEEDLE       64
+#define CS_DP_MAX_WINDOW      512
+#define CS_MAX_QUERY_TERMS     16
+
+static inline uint8_t cs_boundary_bonus(CsCharClass prev_cc, CsCharClass curr_cc) {
+    if (curr_cc == CS_CC_WHITE) return 0;
+    if (prev_cc == CS_CC_WHITE) return CS_BONUS_SPACE;
+    if (prev_cc == CS_CC_PATH)  return CS_BONUS_PATH;
+    if (prev_cc == CS_CC_DELIM) return CS_BONUS_DELIM;
+    if (prev_cc == CS_CC_LOWER && curr_cc == CS_CC_UPPER) return CS_BONUS_CAMEL;
+    if ((prev_cc == CS_CC_DIGIT && (curr_cc == CS_CC_LOWER || curr_cc == CS_CC_UPPER)) ||
+        ((prev_cc == CS_CC_LOWER || prev_cc == CS_CC_UPPER) && curr_cc == CS_CC_DIGIT))
+        return CS_BONUS_DIGIT;
+    return 0;
+}
+
+static int utf8_to_cps_full(const char *src, size_t src_len,
+                            uint32_t *fold_out, uint32_t *lower_out,
+                            uint8_t *bonus_out, int cap) {
+    if (cap <= 0) return 0;
     if (!src || src_len == 0) {
-        out[0] = 0;
+        if (fold_out) fold_out[0] = 0;
+        if (lower_out) lower_out[0] = 0;
         return 0;
     }
 
     const unsigned char *p = (const unsigned char *)src;
     const unsigned char *end = p + src_len;
     int n = 0;
+    CsCharClass prev_cc = CS_CC_WHITE;
+
     while (p < end && n < cap - 1) {
-        uint32_t cp = utf8_decode(&p, (size_t)(end - p));
-        out[n++] = cp_tolower(cp);
+        uint32_t raw   = utf8_decode(&p, (size_t)(end - p));
+        uint32_t lower = cp_tolower(raw);
+        uint32_t fold  = cp_fold_diacritic(lower);
+        CsCharClass cc = cp_char_class(raw, fold);
+
+        if (fold_out)  fold_out[n]  = fold;
+        if (lower_out) lower_out[n] = lower;
+        if (bonus_out) bonus_out[n] = (n == 0)
+            ? (uint8_t)((cc == CS_CC_WHITE) ? 0 : CS_BONUS_START)
+            : cs_boundary_bonus(prev_cc, cc);
+
+        prev_cc = cc;
+        n++;
     }
-    out[n] = 0;
+
+    if (fold_out)  fold_out[n]  = 0;
+    if (lower_out) lower_out[n] = 0;
     return n;
 }
 
@@ -361,7 +498,502 @@ int cs_utf8_to_cps(const char *src, uint32_t *out, int cap) {
         if (out && cap > 0) out[0] = 0;
         return 0;
     }
-    return utf8_to_cps_n(src, strlen(src), out, cap);
+    return utf8_to_cps_full(src, strlen(src), out, NULL, NULL, cap);
+}
+
+static inline int cs_is_right_boundary(const uint32_t *hay_fold,
+                                       const uint8_t *hay_bonus,
+                                       int hlen, int end_idx) {
+    if (end_idx >= hlen) return 1;
+    if (!cp_is_alnum(hay_fold[end_idx])) return 1;
+    if (hay_bonus && hay_bonus[end_idx] >= CS_BONUS_CAMEL) return 1;
+    return 0;
+}
+
+static inline int cs_pos_penalty(int pos) {
+    int p = pos / 4;
+    return p > 50 ? 50 : p;
+}
+
+static inline int cs_len_penalty(int hlen) {
+    int p = hlen / 8;
+    return p > 30 ? 30 : p;
+}
+
+static void cs_positions_to_byte_ranges(const char *hay_utf8, int hlen,
+                                        const int *positions, int nlen,
+                                        int *match_pos_out, int *match_len_out,
+                                        int *match_count_out) {
+    if (!match_pos_out || !match_len_out || !match_count_out || !hay_utf8 || nlen <= 0)
+        return;
+
+    int last_cp = positions[nlen - 1] + 1;
+    if (last_cp > hlen) last_cp = hlen;
+    if (last_cp > CS_FUZZY_MAX_CP) last_cp = CS_FUZZY_MAX_CP;
+
+    int byte_off[CS_FUZZY_MAX_CP + 1];
+    const unsigned char *p = (const unsigned char *)hay_utf8;
+    int ci = 0;
+    while (*p && ci < last_cp) {
+        byte_off[ci] = (int)(p - (const unsigned char *)hay_utf8);
+        p += utf8_char_len(p);
+        ci++;
+    }
+    byte_off[ci] = (int)(p - (const unsigned char *)hay_utf8);
+
+    int mc = 0;
+    int i = 0;
+    while (i < nlen && mc < 64) {
+        int start_cp = positions[i];
+        int end_cp   = start_cp;
+
+        while (i + 1 < nlen && positions[i + 1] == positions[i] + 1) {
+            i++;
+            end_cp = positions[i];
+        }
+
+        if (start_cp >= 0 && end_cp + 1 <= ci) {
+            match_pos_out[mc] = byte_off[start_cp];
+            match_len_out[mc] = byte_off[end_cp + 1] - byte_off[start_cp];
+            mc++;
+        }
+
+        i++;
+    }
+
+    *match_count_out = mc;
+}
+
+static int cs_fuzzy_finalize_score(int base_score, int nlen, int hlen,
+                                   const uint32_t *hay_fold,
+                                   const uint8_t *hay_bonus,
+                                   const int *positions) {
+    int start = positions[0];
+    int end   = positions[nlen - 1];
+    int is_contig   = (end - start == nlen - 1);
+    int left_bound  = (start == 0) || (hay_bonus ? (hay_bonus[start] >= CS_BONUS_DIGIT) : 0);
+    int right_bound = cs_is_right_boundary(hay_fold, hay_bonus, hlen, end + 1);
+
+    int score = base_score;
+
+    if (is_contig) {
+        if (start == 0 && nlen == hlen) {
+            score += 400;
+        } else if (start == 0) {
+            score += right_bound ? 300 : 220;
+        } else if (left_bound && right_bound) {
+            score += 200;
+        } else if (left_bound) {
+            score += 140;
+        } else {
+            score += 70;
+        }
+    }
+
+    score -= cs_len_penalty(hlen);
+    return score > 0 ? score : 1;
+}
+
+static inline int cs_cp_matches(uint32_t nf, uint32_t nl,
+                                uint32_t hf, uint32_t hl) {
+    /* Smart-accent: if query char has an explicit accent (nl != nf), require
+     * exact accented match (case-insensitive). Unaccented query chars match
+     * both unaccented and accented hay chars. */
+    if (nl != nf) return hl == nl;
+    return hf == nf;
+}
+
+static int cs_find_best_contiguous(const uint32_t *needle_fold,
+                                   const uint32_t *needle_lower,
+                                   int nlen,
+                                   const uint32_t *hay_fold,
+                                   const uint32_t *hay_lower,
+                                   const uint8_t  *hay_bonus,
+                                   int hlen,
+                                   int start_lo, int end_hi,
+                                   int *out_start, int *out_base_score) {
+    int limit = end_hi - nlen + 1;
+    if (start_lo < 0) start_lo = 0;
+    if (limit > hlen - nlen) limit = hlen - nlen;
+
+    uint32_t nf0 = needle_fold[0];
+    uint32_t nl0 = needle_lower ? needle_lower[0] : nf0;
+
+    int found = 0;
+    int best_start = -1;
+    int best_score = -1000000;
+
+    for (int h = start_lo; h <= limit; h++) {
+        uint32_t hl0 = hay_lower ? hay_lower[h] : hay_fold[h];
+        if (!cs_cp_matches(nf0, nl0, hay_fold[h], hl0)) continue;
+
+        int ok = 1;
+        int acc = (hl0 == nl0) ? CS_BONUS_ACCENT_EXACT : 0;
+        for (int i = 1; i < nlen; i++) {
+            uint32_t nfi = needle_fold[i];
+            uint32_t nli = needle_lower ? needle_lower[i] : nfi;
+            uint32_t hli = hay_lower ? hay_lower[h + i] : hay_fold[h + i];
+            if (!cs_cp_matches(nfi, nli, hay_fold[h + i], hli)) {
+                ok = 0;
+                break;
+            }
+            if (hli == nli) acc += CS_BONUS_ACCENT_EXACT;
+        }
+        if (!ok) continue;
+
+        int b0 = hay_bonus ? (int)hay_bonus[h] : (h == 0 ? CS_BONUS_START : 0);
+        int rb = cs_is_right_boundary(hay_fold, hay_bonus, hlen, h + nlen)
+            ? CS_BONUS_RIGHT_BOUND : 0;
+        int s = nlen * CS_SCORE_MATCH + b0 + (nlen - 1) * CS_BONUS_CONSECUTIVE +
+                acc + rb - cs_pos_penalty(h);
+        if (!found || s > best_score) {
+            best_score = s;
+            best_start = h;
+            found = 1;
+        }
+    }
+
+    if (found) {
+        if (out_start) *out_start = best_start;
+        if (out_base_score) *out_base_score = best_score;
+    }
+    return found;
+}
+
+static int cs_fuzzy_alignment_is_clean(const uint32_t *hay_fold,
+                                       const int *positions, int nlen) {
+    int start = positions[0];
+    int end   = positions[nlen - 1];
+    int span  = end - start + 1;
+
+    /* Contiguous substring matches are always clean */
+    if (span == nlen) return 1;
+
+    /* Short terms (<= 3 chars) must be contiguous to avoid noise */
+    if (nlen < 4) return 0;
+
+    /* Non-contiguous fuzzy matches must stay tight within one word/identifier:
+     * - tight span
+     * - no single gap > 3 chars
+     * - never jump across whitespace (multi-word search uses spaces instead) */
+    int extra = nlen / 2 + 2;
+    if (extra > 8) extra = 8;
+    if (span > nlen + extra) return 0;
+
+    int has_consec = 0;
+    for (int i = 1; i < nlen; i++) {
+        int gap = positions[i] - positions[i - 1] - 1;
+        if (gap == 0) {
+            has_consec = 1;
+        } else {
+            if (gap > 3) return 0;
+            for (int k = positions[i - 1] + 1; k < positions[i]; k++) {
+                uint32_t ch = hay_fold[k];
+                if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r')
+                    return 0;
+            }
+        }
+    }
+
+    return has_consec;
+}
+
+static int cs_fuzzy_score_rich(const uint32_t *needle_fold,
+                               const uint32_t *needle_lower,
+                               int nlen,
+                               const uint32_t *hay_fold,
+                               const uint32_t *hay_lower,
+                               const uint8_t  *hay_bonus,
+                               int hlen,
+                               const char *hay_utf8,
+                               int *match_pos_out, int *match_len_out,
+                               int *match_count_out,
+                               int *out_start_cp, int *out_end_cp)
+{
+    if (match_count_out) *match_count_out = 0;
+    if (out_start_cp) *out_start_cp = -1;
+    if (out_end_cp) *out_end_cp = -1;
+
+    if (nlen == 0) return 1;
+    if (hlen == 0 || nlen > hlen || !hay_fold || !needle_fold) return 0;
+
+    /* 1-character queries: only match at word / CamelCase boundaries to avoid
+     * matching arbitrary letters buried in the middle of unrelated words. */
+    if (nlen == 1) {
+        uint32_t nf = needle_fold[0];
+        uint32_t nl = needle_lower ? needle_lower[0] : nf;
+        int best_j = -1;
+        int best_score = -1000000;
+
+        for (int j = 0; j < hlen; j++) {
+            uint32_t hl = hay_lower ? hay_lower[j] : hay_fold[j];
+            if (!cs_cp_matches(nf, nl, hay_fold[j], hl)) continue;
+
+            int b = hay_bonus ? (int)hay_bonus[j] : (j == 0 ? CS_BONUS_START : 0);
+            if (j > 0 && b < CS_BONUS_DIGIT) continue;
+
+            int acc = (hl == nl) ? CS_BONUS_ACCENT_EXACT : 0;
+            int raw = CS_SCORE_MATCH + b + acc - cs_pos_penalty(j);
+            int pos_arr[1] = { j };
+            int s = cs_fuzzy_finalize_score(raw, 1, hlen, hay_fold, hay_bonus, pos_arr);
+            if (s > best_score) {
+                best_score = s;
+                best_j = j;
+            }
+        }
+
+        if (best_j < 0) return 0;
+
+        if (out_start_cp) *out_start_cp = best_j;
+        if (out_end_cp)   *out_end_cp   = best_j;
+        if (match_pos_out && match_len_out && match_count_out && hay_utf8) {
+            int pos_arr[1] = { best_j };
+            cs_positions_to_byte_ranges(hay_utf8, hlen, pos_arr, 1,
+                                        match_pos_out, match_len_out, match_count_out);
+        }
+        return best_score;
+    }
+
+    /* 2-3 character queries: require contiguous substring match (eliminates
+     * scattered-letter noise across long clipboard entries). */
+    if (nlen <= 3) {
+        int best_start = -1;
+        int base_score = 0;
+        if (!cs_find_best_contiguous(needle_fold, needle_lower, nlen,
+                                     hay_fold, hay_lower, hay_bonus, hlen,
+                                     0, hlen - 1, &best_start, &base_score)) {
+            return 0;
+        }
+
+        int positions[4];
+        for (int i = 0; i < nlen; i++)
+            positions[i] = best_start + i;
+
+        int final_score = cs_fuzzy_finalize_score(base_score, nlen, hlen,
+                                                  hay_fold, hay_bonus, positions);
+        if (out_start_cp) *out_start_cp = positions[0];
+        if (out_end_cp)   *out_end_cp   = positions[nlen - 1];
+        if (match_pos_out && match_len_out && match_count_out && hay_utf8) {
+            cs_positions_to_byte_ranges(hay_utf8, hlen, positions, nlen,
+                                        match_pos_out, match_len_out, match_count_out);
+        }
+        return final_score;
+    }
+
+    /* 4+ character queries: fast O(hlen) subsequence filter with smart-accent */
+    int first_pos = -1;
+    int first_end = -1;
+    {
+        int ni = 0;
+        uint32_t tf = needle_fold[0];
+        uint32_t tl = needle_lower ? needle_lower[0] : tf;
+        for (int hi = 0; hi < hlen; hi++) {
+            uint32_t hl = hay_lower ? hay_lower[hi] : hay_fold[hi];
+            if (cs_cp_matches(tf, tl, hay_fold[hi], hl)) {
+                if (ni == 0) first_pos = hi;
+                ni++;
+                if (ni == nlen) {
+                    first_end = hi;
+                    break;
+                }
+                tf = needle_fold[ni];
+                tl = needle_lower ? needle_lower[ni] : tf;
+            }
+        }
+        if (ni < nlen) return 0;
+    }
+
+    /* Rightmost valid end bound */
+    int last_pos = first_end;
+    {
+        uint32_t lf = needle_fold[nlen - 1];
+        uint32_t ll = needle_lower ? needle_lower[nlen - 1] : lf;
+        for (int hi = hlen - 1; hi > first_end; hi--) {
+            uint32_t hl = hay_lower ? hay_lower[hi] : hay_fold[hi];
+            if (cs_cp_matches(lf, ll, hay_fold[hi], hl)) {
+                last_pos = hi;
+                break;
+            }
+        }
+    }
+
+    int positions[CS_FUZZY_MAX_CP];
+    int win_len = last_pos - first_pos + 1;
+    int base_score = 0;
+
+    /* Prefer best contiguous substring when present — fast and exact */
+    int best_exact_start = -1;
+    int best_exact_score = 0;
+    if (cs_find_best_contiguous(needle_fold, needle_lower, nlen,
+                                hay_fold, hay_lower, hay_bonus, hlen,
+                                first_pos, last_pos,
+                                &best_exact_start, &best_exact_score)) {
+        for (int i = 0; i < nlen; i++)
+            positions[i] = best_exact_start + i;
+        base_score = best_exact_score;
+    } else if (nlen <= CS_DP_MAX_NEEDLE && win_len <= CS_DP_MAX_WINDOW) {
+        /* Optimal global alignment DP (fzf/fzy-style) over [first_pos, last_pos] */
+        const int32_t NEG_INF = -1000000000;
+        int32_t M_prev[CS_DP_MAX_WINDOW];
+        int32_t M_curr[CS_DP_MAX_WINDOW];
+        int16_t trace[CS_DP_MAX_NEEDLE][CS_DP_MAX_WINDOW];
+
+        /* Row 0: match needle[0] */
+        uint32_t nf0 = needle_fold[0];
+        uint32_t nl0 = needle_lower ? needle_lower[0] : nf0;
+        for (int j = 0; j < win_len; j++) {
+            int p = first_pos + j;
+            uint32_t hlp = hay_lower ? hay_lower[p] : hay_fold[p];
+            if (cs_cp_matches(nf0, nl0, hay_fold[p], hlp)) {
+                int b   = hay_bonus ? (int)hay_bonus[p] : (p == 0 ? CS_BONUS_START : 0);
+                int acc = (hlp == nl0) ? CS_BONUS_ACCENT_EXACT : 0;
+                M_prev[j] = CS_SCORE_MATCH + b + acc - cs_pos_penalty(p);
+                trace[0][j] = -1;
+            } else {
+                M_prev[j] = NEG_INF;
+                trace[0][j] = -1;
+            }
+        }
+
+        /* Rows 1..nlen-1 */
+        for (int i = 1; i < nlen; i++) {
+            uint32_t nfi = needle_fold[i];
+            uint32_t nli = needle_lower ? needle_lower[i] : nfi;
+            int32_t best_gap = NEG_INF;
+            int16_t best_gap_k = -1;
+
+            for (int j = 0; j < i; j++) {
+                M_curr[j] = NEG_INF;
+                trace[i][j] = -1;
+            }
+
+            for (int j = i; j < win_len; j++) {
+                /* Do not allow fuzzy gaps to cross whitespace inside one token */
+                int prev_p = first_pos + j - 1;
+                uint32_t prev_ch = hay_fold[prev_p];
+                if (prev_ch == ' ' || prev_ch == '\t' || prev_ch == '\n' || prev_ch == '\r') {
+                    best_gap = NEG_INF;
+                    best_gap_k = -1;
+                } else {
+                    if (best_gap > NEG_INF)
+                        best_gap += CS_PENALTY_GAP_EXT;
+
+                    if (j >= 2 && M_prev[j - 2] > NEG_INF) {
+                        int32_t start_gap = M_prev[j - 2] + CS_PENALTY_GAP_START;
+                        if (start_gap > best_gap) {
+                            best_gap = start_gap;
+                            best_gap_k = (int16_t)(j - 2);
+                        }
+                    }
+                }
+
+                int p = first_pos + j;
+                uint32_t hlp = hay_lower ? hay_lower[p] : hay_fold[p];
+                if (!cs_cp_matches(nfi, nli, hay_fold[p], hlp)) {
+                    M_curr[j] = NEG_INF;
+                    trace[i][j] = -1;
+                    continue;
+                }
+
+                int b   = hay_bonus ? (int)hay_bonus[p] : 0;
+                int acc = (hlp == nli) ? CS_BONUS_ACCENT_EXACT : 0;
+
+                int32_t best_val = NEG_INF;
+                int16_t best_k   = -1;
+
+                /* Option A: consecutive match from j - 1 */
+                if (M_prev[j - 1] > NEG_INF) {
+                    int consec_bonus = b > CS_BONUS_CONSECUTIVE ? b : CS_BONUS_CONSECUTIVE;
+                    int32_t val = M_prev[j - 1] + CS_SCORE_MATCH + consec_bonus + acc;
+                    best_val = val;
+                    best_k   = (int16_t)(j - 1);
+                }
+
+                /* Option B: match after a gap from best_gap_k <= j - 2 */
+                if (best_gap > NEG_INF) {
+                    int32_t val = best_gap + CS_SCORE_MATCH + b + acc;
+                    if (val > best_val) {
+                        best_val = val;
+                        best_k   = best_gap_k;
+                    }
+                }
+
+                M_curr[j] = best_val;
+                trace[i][j] = best_k;
+            }
+
+            memcpy(M_prev, M_curr, (size_t)win_len * sizeof(int32_t));
+        }
+
+        /* Choose best ending position (with right-boundary tie-break bonus) */
+        int best_end_j = -1;
+        int32_t best_end_val = NEG_INF;
+        for (int j = nlen - 1; j < win_len; j++) {
+            if (M_prev[j] <= NEG_INF) continue;
+            int p = first_pos + j;
+            int32_t v = M_prev[j] +
+                (cs_is_right_boundary(hay_fold, hay_bonus, hlen, p + 1) ? CS_BONUS_RIGHT_BOUND : 0);
+            if (v > best_end_val) {
+                best_end_val = v;
+                best_end_j = j;
+            }
+        }
+
+        if (best_end_j < 0) return 0;
+
+        int cur = best_end_j;
+        for (int i = nlen - 1; i >= 0; i--) {
+            positions[i] = first_pos + cur;
+            cur = trace[i][cur];
+        }
+        base_score = (int)M_prev[best_end_j];
+    } else {
+        /* Large-window fallback: backward tighten from first_end */
+        positions[0] = first_pos;
+        int ni = nlen - 1;
+        for (int hi = first_end; hi >= first_pos && ni >= 0; hi--) {
+            uint32_t nfi = needle_fold[ni];
+            uint32_t nli = needle_lower ? needle_lower[ni] : nfi;
+            uint32_t hli = hay_lower ? hay_lower[hi] : hay_fold[hi];
+            if (cs_cp_matches(nfi, nli, hay_fold[hi], hli)) {
+                positions[ni--] = hi;
+            }
+        }
+        if (ni >= 0) return 0;
+        base_score = -cs_pos_penalty(positions[0]);
+        for (int i = 0; i < nlen; i++) {
+            int p = positions[i];
+            int b = hay_bonus ? (int)hay_bonus[p] : (p == 0 ? CS_BONUS_START : 0);
+            int acc = (hay_lower && needle_lower && hay_lower[p] == needle_lower[i])
+                ? CS_BONUS_ACCENT_EXACT : 0;
+            if (i == 0) {
+                base_score += CS_SCORE_MATCH + b + acc;
+            } else if (p == positions[i - 1] + 1) {
+                int cb = b > CS_BONUS_CONSECUTIVE ? b : CS_BONUS_CONSECUTIVE;
+                base_score += CS_SCORE_MATCH + cb + acc;
+            } else {
+                int gap = p - positions[i - 1] - 1;
+                base_score += CS_SCORE_MATCH + b + acc +
+                              CS_PENALTY_GAP_START + (gap - 1) * CS_PENALTY_GAP_EXT;
+            }
+        }
+    }
+
+    if (!cs_fuzzy_alignment_is_clean(hay_fold, positions, nlen))
+        return 0;
+
+    int final_score = cs_fuzzy_finalize_score(base_score, nlen, hlen,
+                                              hay_fold, hay_bonus, positions);
+
+    if (out_start_cp) *out_start_cp = positions[0];
+    if (out_end_cp)   *out_end_cp   = positions[nlen - 1];
+
+    if (match_pos_out && match_len_out && match_count_out && hay_utf8) {
+        cs_positions_to_byte_ranges(hay_utf8, hlen, positions, nlen,
+                                    match_pos_out, match_len_out, match_count_out);
+    }
+
+    return final_score;
 }
 
 int cs_fuzzy_score_cps(const uint32_t *needle, int nlen,
@@ -370,103 +1002,30 @@ int cs_fuzzy_score_cps(const uint32_t *needle, int nlen,
                        int *match_pos_out, int *match_len_out,
                        int *match_count_out)
 {
-    if (nlen == 0) return 1;
-    if (hlen == 0 || nlen > hlen) return 0;
-
-    /* Fast O(hlen) subsequence check first: rejects non-matching items without
-     * running the O(hlen * nlen) exact substring scan. */
-    int positions[CS_FUZZY_MAX_CP];
-    int ni = 0, hi = 0;
-    uint32_t target = needle[0];
-    while (hi < hlen) {
-        if (hay[hi] == target) {
-            positions[ni++] = hi;
-            if (ni == nlen) break;
-            target = needle[ni];
-        }
-        hi++;
-    }
-    if (ni < nlen) return 0;
-
-    int exact_bonus = 0;
-    if (positions[nlen - 1] - positions[0] == nlen - 1) {
-        exact_bonus = 2000;
-    } else {
-        uint32_t first = needle[0];
-        int limit = hlen - nlen;
-        for (int h = positions[0]; h <= limit; h++) {
-            if (hay[h] != first) continue;
-            int ok = 1;
-            for (int i = 1; i < nlen; i++) {
-                if (hay[h + i] != needle[i]) { ok = 0; break; }
-            }
-            if (ok) { exact_bonus = 2000; break; }
-        }
+    uint8_t bonus[CS_FUZZY_MAX_CP];
+    int blen = hlen < CS_FUZZY_MAX_CP ? hlen : CS_FUZZY_MAX_CP;
+    CsCharClass prev_cc = CS_CC_WHITE;
+    for (int i = 0; i < blen; i++) {
+        CsCharClass cc = cp_char_class(hay[i], hay[i]);
+        bonus[i] = (i == 0)
+            ? (uint8_t)((cc == CS_CC_WHITE) ? 0 : CS_BONUS_START)
+            : cs_boundary_bonus(prev_cc, cc);
+        prev_cc = cc;
     }
 
-    int score = exact_bonus + nlen * 10;
-
-    for (int i = 1; i < nlen; i++)
-        if (positions[i] == positions[i - 1] + 1) score += 100;
-
-    for (int i = 0; i < nlen; i++) {
-        int p = positions[i];
-        if (p == 0 || hay[p - 1] == ' ' || hay[p - 1] == '/' ||
-            hay[p - 1] == '-' || hay[p - 1] == '_' || hay[p - 1] == '.')
-            score += 500;
-    }
-
-    int span = positions[nlen - 1] - positions[0] + 1;
-    score -= (span - nlen);
-
-    if (positions[nlen - 1] - positions[0] == nlen - 1) score += 1000;
-
-    if (match_pos_out && match_len_out && match_count_out && hay_utf8) {
-        int last_cp = positions[nlen - 1] + 1;
-        if (last_cp > hlen) last_cp = hlen;
-        if (last_cp > CS_FUZZY_MAX_CP) last_cp = CS_FUZZY_MAX_CP;
-
-        int byte_off[CS_FUZZY_MAX_CP + 1];
-        const unsigned char *p = (const unsigned char *)hay_utf8;
-        int ci = 0;
-        while (*p && ci < last_cp) {
-            byte_off[ci] = (int)(p - (const unsigned char *)hay_utf8);
-            p += utf8_char_len(p);
-            ci++;
-        }
-        byte_off[ci] = (int)(p - (const unsigned char *)hay_utf8);
-
-        int mc = 0;
-        int i = 0;
-        while (i < nlen && mc < 64) {
-            int start_cp = positions[i];
-            int end_cp   = start_cp;
-
-            while (i + 1 < nlen && positions[i + 1] == positions[i] + 1) {
-                i++;
-                end_cp = positions[i];
-            }
-
-            if (start_cp <= ci && end_cp + 1 <= ci) {
-                match_pos_out[mc] = byte_off[start_cp];
-                match_len_out[mc] = byte_off[end_cp + 1] - byte_off[start_cp];
-                mc++;
-            }
-
-            i++;
-        }
-
-        *match_count_out = mc;
-    }
-
-    return score > 0 ? score : 1;
+    return cs_fuzzy_score_rich(needle, needle, nlen,
+                               hay, hay, bonus, blen, hay_utf8,
+                               match_pos_out, match_len_out, match_count_out,
+                               NULL, NULL);
 }
 
 static int cs_core_arena_append(CsCore *core, const char *utf8, size_t utf8_len,
                                 int max_cps, uint32_t *out_off, int *out_len) {
-    uint32_t tmp[CS_FUZZY_MAX_CP];
+    uint32_t tmp_fold[CS_FUZZY_MAX_CP];
+    uint32_t tmp_lower[CS_FUZZY_MAX_CP];
+    uint8_t  tmp_bonus[CS_FUZZY_MAX_CP];
     int cap = max_cps < CS_FUZZY_MAX_CP ? max_cps : CS_FUZZY_MAX_CP;
-    int len = utf8_to_cps_n(utf8, utf8_len, tmp, cap);
+    int len = utf8_to_cps_full(utf8, utf8_len, tmp_fold, tmp_lower, tmp_bonus, cap);
 
     if (len == 0) {
         *out_off = 0;
@@ -481,15 +1040,26 @@ static int cs_core_arena_append(CsCore *core, const char *utf8, size_t utf8_len,
             if (new_cap > SIZE_MAX / 2U) return 0;
             new_cap *= 2U;
         }
-        uint32_t *new_arena = realloc(core->cp_arena, new_cap * sizeof(uint32_t));
-        if (!new_arena) return 0;
-        core->cp_arena = new_arena;
+        uint32_t *new_fold = realloc(core->cp_arena, new_cap * sizeof(uint32_t));
+        if (!new_fold) return 0;
+        core->cp_arena = new_fold;
+
+        uint32_t *new_lower = realloc(core->cp_lower_arena, new_cap * sizeof(uint32_t));
+        if (!new_lower) return 0;
+        core->cp_lower_arena = new_lower;
+
+        uint8_t *new_bonus = realloc(core->cp_bonus_arena, new_cap * sizeof(uint8_t));
+        if (!new_bonus) return 0;
+        core->cp_bonus_arena = new_bonus;
+
         core->cp_arena_cap = new_cap;
     }
 
     *out_off = (uint32_t)core->cp_arena_len;
     *out_len = len;
-    memcpy(core->cp_arena + core->cp_arena_len, tmp, (size_t)len * sizeof(uint32_t));
+    memcpy(core->cp_arena + core->cp_arena_len, tmp_fold, (size_t)len * sizeof(uint32_t));
+    memcpy(core->cp_lower_arena + core->cp_arena_len, tmp_lower, (size_t)len * sizeof(uint32_t));
+    memcpy(core->cp_bonus_arena + core->cp_arena_len, tmp_bonus, (size_t)len * sizeof(uint8_t));
     core->cp_arena_len += (size_t)len;
     return 1;
 }
@@ -521,6 +1091,32 @@ static int cs_core_read_data_version(sqlite3 *db, int64_t *out_ver) {
         sqlite3_finalize(stmt);
     }
     return ok;
+}
+
+static int cs_preview_has_datetime(const char *s) {
+    if (!s) return 0;
+    /* Match YYYY-MM-DD HH:MM anywhere in preview */
+    for (const char *p = s; *p; p++) {
+        if (p[0] >= '0' && p[0] <= '9' &&
+            p[1] >= '0' && p[1] <= '9' &&
+            p[2] >= '0' && p[2] <= '9' &&
+            p[3] >= '0' && p[3] <= '9' &&
+            p[4] == '-' &&
+            p[5] >= '0' && p[5] <= '9' &&
+            p[6] >= '0' && p[6] <= '9' &&
+            p[7] == '-' &&
+            p[8] >= '0' && p[8] <= '9' &&
+            p[9] >= '0' && p[9] <= '9' &&
+            p[10] == ' ' &&
+            p[11] >= '0' && p[11] <= '9' &&
+            p[12] >= '0' && p[12] <= '9' &&
+            p[13] == ':' &&
+            p[14] >= '0' && p[14] <= '9' &&
+            p[15] >= '0' && p[15] <= '9') {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int cs_core_reload_db(CsCore *core) {
@@ -610,6 +1206,29 @@ static int cs_core_reload_db(CsCore *core) {
                 if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
         }
 
+        /* Ensure IMAGE previews always include capture date & time (covers both
+         * existing database rows and newly captured images). */
+        if (c->type == CS_TYPE_IMAGE && c->timestamp > 0 &&
+            !cs_preview_has_datetime(c->preview)) {
+            time_t ts_val = (time_t)c->timestamp;
+            struct tm tm_val;
+            char dt_buf[32] = {0};
+            if (localtime_r(&ts_val, &tm_val) &&
+                strftime(dt_buf, sizeof(dt_buf), "%Y-%m-%d %H:%M:%S", &tm_val) > 0) {
+                const char *base_prev = (c->preview && c->preview[0]) ? c->preview : "Copied image";
+                char enriched[512];
+                int n = snprintf(enriched, sizeof(enriched), "%s — %s", base_prev, dt_buf);
+                if (n > 0) {
+                    char *dup = strdup(enriched);
+                    if (dup) {
+                        free(c->preview);
+                        c->preview = dup;
+                        prev_len = strlen(c->preview);
+                    }
+                }
+            }
+        }
+
         const char *mime = (const char *)sqlite3_column_text(stmt, 3);
         const char *mime_src = mime ? mime : "";
         size_t mime_len = strlen(mime_src);
@@ -626,10 +1245,11 @@ static int cs_core_reload_db(CsCore *core) {
         cs_core_arena_append(core, c->mime_type ? c->mime_type : "", mime_len,
                              256, &cc->mime_cp_off, &cc->mime_cp_len);
 
-        char id_str[32];
-        int id_len = snprintf(id_str, sizeof(id_str), "%" PRId64, c->id);
+        int id_len = snprintf(cc->id_str, sizeof(cc->id_str), "%" PRId64, c->id);
         if (id_len < 0) id_len = 0;
-        cc->id_cp_len = utf8_to_cps_n(id_str, (size_t)id_len, cc->id_cps, 24);
+        if ((size_t)id_len >= sizeof(cc->id_str))
+            id_len = (int)sizeof(cc->id_str) - 1;
+        cc->id_str_len = id_len;
 
         core->all_count++;
     }
@@ -643,6 +1263,97 @@ static int cs_core_reload_db(CsCore *core) {
     core->cached_total_changes = local_changes;
     core->cache_valid = 1;
     core->cache_dirty = 0;
+    return 1;
+}
+
+typedef struct {
+    uint32_t fold[CS_SEARCH_MAX];
+    uint32_t lower[CS_SEARCH_MAX];
+    int      len;
+} CsQueryTerm;
+
+typedef struct {
+    int pos;
+    int len;
+} CsMatchRange;
+
+static int cmp_match_range(const void *a, const void *b) {
+    const CsMatchRange *ra = (const CsMatchRange *)a;
+    const CsMatchRange *rb = (const CsMatchRange *)b;
+    if (ra->pos != rb->pos) return ra->pos - rb->pos;
+    return rb->len - ra->len;
+}
+
+static int cs_merge_match_ranges(CsMatchRange *ranges, int count,
+                                 int *pos_out, int *len_out, int max_out) {
+    if (count <= 0 || !pos_out || !len_out || max_out <= 0) return 0;
+
+    if (count > 1)
+        qsort(ranges, (size_t)count, sizeof(CsMatchRange), cmp_match_range);
+
+    int out = 0;
+    for (int i = 0; i < count; i++) {
+        if (ranges[i].len <= 0) continue;
+        if (out == 0) {
+            pos_out[0] = ranges[i].pos;
+            len_out[0] = ranges[i].len;
+            out = 1;
+        } else {
+            int prev_end = pos_out[out - 1] + len_out[out - 1];
+            int cur_end  = ranges[i].pos + ranges[i].len;
+            if (ranges[i].pos <= prev_end) {
+                if (cur_end > prev_end)
+                    len_out[out - 1] = cur_end - pos_out[out - 1];
+            } else if (out < max_out) {
+                pos_out[out] = ranges[i].pos;
+                len_out[out] = ranges[i].len;
+                out++;
+            }
+        }
+    }
+    return out;
+}
+
+static int cs_cps_contains_contiguous(const uint32_t *hay, int hlen,
+                                      const uint32_t *needle, int nlen) {
+    if (!hay || !needle || nlen <= 0 || nlen > hlen) return 0;
+    uint32_t first = needle[0];
+    int limit = hlen - nlen;
+    for (int i = 0; i <= limit; i++) {
+        if (hay[i] != first) continue;
+        int ok = 1;
+        for (int j = 1; j < nlen; j++) {
+            if (hay[i + j] != needle[j]) { ok = 0; break; }
+        }
+        if (ok) return 1;
+    }
+    return 0;
+}
+
+static int cs_is_generic_text_mime(const char *mime) {
+    if (!mime || !mime[0]) return 1;
+    return strcmp(mime, "text/plain") == 0 ||
+           strcmp(mime, "text/plain;charset=utf-8") == 0 ||
+           strcmp(mime, "text/plain; charset=utf-8") == 0;
+}
+
+static const char *cs_type_keyword(int type) {
+    switch (type) {
+        case CS_TYPE_TEXT:   return "text";
+        case CS_TYPE_IMAGE:  return "image";
+        case CS_TYPE_FILE:   return "file";
+        case CS_TYPE_FOLDER: return "folder";
+        case CS_TYPE_URL:    return "url";
+        case CS_TYPE_MULTI:  return "multi";
+        default:             return "";
+    }
+}
+
+static int cs_ascii_is_all_digits(const char *s, size_t len) {
+    if (!s || len == 0) return 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+    }
     return 1;
 }
 
@@ -664,38 +1375,201 @@ static int cs_core_rebuild_view(CsCore *core, const char *query) {
         }
         core->view_count = core->all_count;
     } else {
-        uint32_t ncp[CS_FUZZY_MAX_CP];
-        int nlen = cs_utf8_to_cps(query, ncp, CS_FUZZY_MAX_CP);
+        /* Trim leading/trailing ASCII whitespace */
+        const char *qstart = query;
+        while (*qstart == ' ' || *qstart == '\t' || *qstart == '\r' || *qstart == '\n')
+            qstart++;
+        size_t qlen = strlen(qstart);
+        while (qlen > 0 && (qstart[qlen - 1] == ' ' || qstart[qlen - 1] == '\t' ||
+                            qstart[qlen - 1] == '\r' || qstart[qlen - 1] == '\n'))
+            qlen--;
 
-        if (nlen == 0) {
-            for (int i = 0; i < core->all_count; i++) {
-                core->view[i] = core->all_clips[i].clip;
-                core->view[i].fuzzy_score = 1;
+        /* Check for explicit "url:" prefix:
+         * - Default search excludes URL & MULTI-URL items to avoid noisy hits.
+         * - "url:" searches ONLY URL & MULTI-URL items ("url:" alone lists all URLs). */
+        int url_only = 0;
+        if (qlen >= 4 && strncasecmp(qstart, "url:", 4) == 0) {
+            url_only = 1;
+            qstart += 4;
+            qlen -= 4;
+            while (qlen > 0 && (*qstart == ' ' || *qstart == '\t' ||
+                                *qstart == '\r' || *qstart == '\n')) {
+                qstart++;
+                qlen--;
             }
-            core->view_count = core->all_count;
-        } else {
+        }
+
+        CsQueryTerm terms[CS_MAX_QUERY_TERMS];
+        int term_count = 0;
+        {
+            const char *p = qstart;
+            const char *end = qstart + qlen;
+            while (p < end && term_count < CS_MAX_QUERY_TERMS) {
+                while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+                    p++;
+                if (p >= end) break;
+                const char *tstart = p;
+                while (p < end && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+                    p++;
+                int tlen = utf8_to_cps_full(tstart, (size_t)(p - tstart),
+                                            terms[term_count].fold,
+                                            terms[term_count].lower,
+                                            NULL, CS_SEARCH_MAX);
+                if (tlen > 0) {
+                    terms[term_count].len = tlen;
+                    term_count++;
+                }
+            }
+        }
+
+        if (term_count == 0) {
             int kept = 0;
-            const uint32_t *arena = core->cp_arena;
+            for (int i = 0; i < core->all_count; i++) {
+                const Clip *c = &core->all_clips[i].clip;
+                int is_url = (c->type == CS_TYPE_URL || cs_clip_is_multi_url(c));
+                if (url_only && !is_url) continue;
+                core->view[kept] = *c;
+                core->view[kept].fuzzy_score = 1;
+                kept++;
+            }
+            core->view_count = kept;
+        } else {
+            uint32_t full_fold[CS_SEARCH_MAX];
+            uint32_t full_lower[CS_SEARCH_MAX];
+            int full_len = utf8_to_cps_full(qstart, qlen, full_fold, full_lower,
+                                            NULL, CS_SEARCH_MAX);
+
+            int single_numeric = (term_count == 1) && cs_ascii_is_all_digits(qstart, qlen);
+            int query_has_slash = (memchr(qstart, '/', qlen) != NULL);
+
+            char qlower_ascii[CS_SEARCH_MAX];
+            size_t qla_len = qlen < sizeof(qlower_ascii) - 1 ? qlen : sizeof(qlower_ascii) - 1;
+            for (size_t k = 0; k < qla_len; k++) {
+                unsigned char ch = (unsigned char)qstart[k];
+                qlower_ascii[k] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : (char)ch;
+            }
+            qlower_ascii[qla_len] = '\0';
+
+            int kept = 0;
+            const uint32_t *fold_arena  = core->cp_arena;
+            const uint32_t *lower_arena = core->cp_lower_arena;
+            const uint8_t  *bonus_arena = core->cp_bonus_arena;
 
             for (int i = 0; i < core->all_count; i++) {
                 const CsCachedClip *cc = &core->all_clips[i];
+                int is_url = (cc->clip.type == CS_TYPE_URL || cs_clip_is_multi_url(&cc->clip));
+                if (url_only) {
+                    if (!is_url) continue;
+                } else {
+                    if (is_url) continue;
+                }
+
+                const char *prev_utf8 = cc->clip.preview ? cc->clip.preview : "";
+
+                const uint32_t *prev_fold =
+                    (cc->preview_cp_len > 0 && fold_arena) ? (fold_arena + cc->preview_cp_off) : NULL;
+                const uint32_t *prev_lower =
+                    (cc->preview_cp_len > 0 && lower_arena) ? (lower_arena + cc->preview_cp_off) : NULL;
+                const uint8_t *prev_bonus =
+                    (cc->preview_cp_len > 0 && bonus_arena) ? (bonus_arena + cc->preview_cp_off) : NULL;
+
                 int tmp_pos[64], tmp_len[64], tmp_cnt = 0;
+                int s_prev = 0;
 
-                const uint32_t *prev_cps =
-                    (cc->preview_cp_len > 0 && arena) ? (arena + cc->preview_cp_off) : NULL;
-                int s_prev = cs_fuzzy_score_cps(ncp, nlen, prev_cps, cc->preview_cp_len,
-                                                cc->clip.preview ? cc->clip.preview : "",
-                                                tmp_pos, tmp_len, &tmp_cnt);
+                if (term_count == 1) {
+                    s_prev = cs_fuzzy_score_rich(
+                        terms[0].fold, terms[0].lower, terms[0].len,
+                        prev_fold, prev_lower, prev_bonus, cc->preview_cp_len,
+                        prev_utf8, tmp_pos, tmp_len, &tmp_cnt, NULL, NULL);
+                } else {
+                    /* Multi-term AND matching: every term must match in any order */
+                    CsMatchRange all_ranges[128];
+                    int total_ranges = 0;
+                    int prev_start_cp = -1;
+                    int order_bonus = 0;
+                    int sum_score = 0;
+                    int all_matched = 1;
 
-                const uint32_t *mime_cps =
-                    (cc->mime_cp_len > 0 && arena) ? (arena + cc->mime_cp_off) : NULL;
-                int s_mime = cs_fuzzy_score_cps(ncp, nlen, mime_cps, cc->mime_cp_len,
-                                                NULL, NULL, NULL, NULL);
+                    for (int t = 0; t < term_count; t++) {
+                        int t_pos[64], t_len[64], t_cnt = 0;
+                        int start_cp = -1, end_cp = -1;
+                        int ts = cs_fuzzy_score_rich(
+                            terms[t].fold, terms[t].lower, terms[t].len,
+                            prev_fold, prev_lower, prev_bonus, cc->preview_cp_len,
+                            prev_utf8, t_pos, t_len, &t_cnt, &start_cp, &end_cp);
+                        if (ts <= 0) {
+                            all_matched = 0;
+                            break;
+                        }
+                        sum_score += ts;
+                        if (t > 0 && start_cp > prev_start_cp)
+                            order_bonus += 40;
+                        prev_start_cp = start_cp;
 
-                int s_id = cs_fuzzy_score_cps(ncp, nlen, cc->id_cps, cc->id_cp_len,
-                                              NULL, NULL, NULL, NULL);
+                        for (int r = 0; r < t_cnt && total_ranges < 128; r++) {
+                            all_ranges[total_ranges].pos = t_pos[r];
+                            all_ranges[total_ranges].len = t_len[r];
+                            total_ranges++;
+                        }
+                    }
 
-                int total = s_prev * 2 + s_mime + s_id;
+                    if (all_matched) {
+                        int phrase_bonus = cs_cps_contains_contiguous(
+                            prev_fold, cc->preview_cp_len, full_fold, full_len) ? 120 : 0;
+                        s_prev = sum_score + order_bonus + phrase_bonus;
+                        tmp_cnt = cs_merge_match_ranges(all_ranges, total_ranges,
+                                                        tmp_pos, tmp_len, 64);
+                    }
+                }
+
+                /* Focus default search on TEXT items when scores are close */
+                if (s_prev > 0 && !url_only && cc->clip.type == CS_TYPE_TEXT) {
+                    s_prev += 40;
+                }
+
+                /* ID matching: only when query is strictly numeric */
+                int s_id = 0;
+                if (single_numeric) {
+                    if ((size_t)cc->id_str_len == qlen &&
+                        memcmp(cc->id_str, qstart, qlen) == 0) {
+                        s_id = 5000;
+                    } else if ((size_t)cc->id_str_len > qlen &&
+                               memcmp(cc->id_str, qstart, qlen) == 0) {
+                        s_id = 120;
+                    }
+                }
+
+                /* MIME / type matching: never pollute normal text queries */
+                int s_mime = 0;
+                if (!url_only && query_has_slash && term_count == 1) {
+                    const uint32_t *mime_fold =
+                        (cc->mime_cp_len > 0 && fold_arena) ? (fold_arena + cc->mime_cp_off) : NULL;
+                    if (cs_cps_contains_contiguous(mime_fold, cc->mime_cp_len,
+                                                   terms[0].fold, terms[0].len)) {
+                        s_mime = 600 + terms[0].len * 20;
+                    }
+                } else if (!url_only && s_prev == 0 && s_id == 0 &&
+                           term_count == 1 && terms[0].len >= 3) {
+                    const char *type_kw = cs_type_keyword(cc->clip.type);
+                    if (type_kw[0] && strncmp(type_kw, qlower_ascii, qla_len) == 0) {
+                        s_mime = (strlen(type_kw) == qla_len) ? 260 : 140;
+                    } else if (!cs_is_generic_text_mime(cc->clip.mime_type)) {
+                        const char *mime_str = cc->clip.mime_type ? cc->clip.mime_type : "";
+                        const char *slash = strchr(mime_str, '/');
+                        if (slash && strcmp(slash + 1, qlower_ascii) == 0) {
+                            s_mime = 280;
+                        } else {
+                            const uint32_t *mime_fold =
+                                (cc->mime_cp_len > 0 && fold_arena) ? (fold_arena + cc->mime_cp_off) : NULL;
+                            if (cs_cps_contains_contiguous(mime_fold, cc->mime_cp_len,
+                                                           terms[0].fold, terms[0].len)) {
+                                s_mime = 160 + terms[0].len * 10;
+                            }
+                        }
+                    }
+                }
+
+                int total = s_prev + s_id + s_mime;
                 if (total <= 0) continue;
 
                 Clip *dst = &core->view[kept];
