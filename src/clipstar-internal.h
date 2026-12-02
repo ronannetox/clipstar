@@ -27,6 +27,7 @@
 #endif
 
 #include "clipstar.h"
+#include "clipstar-core.h"
 #include "common.h"
 
 #include <ncurses.h>
@@ -51,7 +52,6 @@
 #include <wchar.h>
 #include <wordexp.h>
 
-#define CS_SEARCH_MAX   256
 #define CS_REFRESH_MS   100
 #define CS_KEY_HELP      31
 
@@ -82,23 +82,6 @@
 #define CS_MARQUEE_STEP_MS          180
 #define CS_MARQUEE_END_PAUSE_MS    1200
 #define CS_DETAIL_STABILIZE_MS       250
-
-typedef struct {
-    int64_t  id;
-    int      type;
-    char    *preview;
-    char    *mime_type;
-    int64_t  timestamp;
-    int      starred;
-    int64_t  pinned_at;
-    int      generated;
-    int64_t  expires_at;
-    int      selected;
-    int      fuzzy_score;
-    int      match_pos[64];
-    int      match_len[64];
-    int      match_count;
-} Clip;
 
 typedef enum { SEL_NONE, SEL_RANGE, SEL_MANUAL } SelMode;
 
@@ -142,6 +125,7 @@ typedef struct {
     int64_t stable_since_ms;
 } CsExpiryFocus;
 
+extern CsCore   g_core;
 extern sqlite3 *g_db;
 extern Clip    *g_clips;
 extern int      g_nclips;
@@ -157,7 +141,6 @@ extern int      g_first_load;
 extern int64_t  g_newest_clip_id;
 extern int64_t  g_multi_copy_old_latest_id;
 extern int64_t  g_focus_after_reload_id;
-extern int64_t  g_next_expiry_cleanup_ms;
 extern int64_t  g_share_seen_event;
 extern int      g_share_completion_pending;
 extern int      g_share_completion_success;
@@ -201,6 +184,7 @@ void marquee_note_activity(CsMarqueeState *state);
 void set_status_msg(const char *msg);
 int fts_sync(void);
 int clips_load(void);
+int clips_load_force(void);
 int db_delete(int64_t id);
 int count_unpinned_clips(void);
 int db_count_pinned_clips(void);

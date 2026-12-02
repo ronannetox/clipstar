@@ -27,6 +27,7 @@ APP       := clipstar
 
 SRCS      := $(SRC_DIR)/main.c \
              $(SRC_DIR)/common.c \
+             $(SRC_DIR)/clipstar-core.c \
              $(SRC_DIR)/clipstar.c \
              $(SRC_DIR)/clipstar-ui.c \
              $(SRC_DIR)/clipstar-actions.c \
@@ -72,8 +73,9 @@ $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
 # Header dependencies for incremental rebuilds
 $(BUILD_DIR)/main.o: $(SRC_DIR)/common.h $(SRC_DIR)/clipstar.h $(SRC_DIR)/clipstar-daemon.h $(SRC_DIR)/clipstar-launcher.h
 $(BUILD_DIR)/common.o: $(SRC_DIR)/common.h
+$(BUILD_DIR)/clipstar-core.o: $(SRC_DIR)/clipstar-core.h $(SRC_DIR)/common.h
 $(BUILD_DIR)/clipstar.o $(BUILD_DIR)/clipstar-ui.o $(BUILD_DIR)/clipstar-actions.o $(BUILD_DIR)/clipstar-share.o: \
-    $(SRC_DIR)/clipstar.h $(SRC_DIR)/clipstar-internal.h $(SRC_DIR)/common.h
+    $(SRC_DIR)/clipstar.h $(SRC_DIR)/clipstar-core.h $(SRC_DIR)/clipstar-internal.h $(SRC_DIR)/common.h
 $(BUILD_DIR)/clipstar-daemon.o: $(SRC_DIR)/clipstar-daemon.h $(SRC_DIR)/common.h
 $(BUILD_DIR)/clipstar-launcher.o: $(SRC_DIR)/clipstar-launcher.h $(SRC_DIR)/common.h
 

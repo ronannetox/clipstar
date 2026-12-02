@@ -8,7 +8,7 @@
 
 `clipstar` is distributed as one executable with three operating modes: a lightweight background daemon (`--daemon`) that watches the clipboard, an ncurses TUI that lets you browse, search, edit, share, and restore previous clipboard items, and a built-in single-instance launcher (`--launcher`) for desktop entries and keyboard shortcuts.
 
-**Documented version: 1.0.1049**
+**Documented version: 1.0.1050**
 
 </div>
 
@@ -668,7 +668,7 @@ Important compile-time constants include:
 
 | Constant | Default | Description |
 |---|---:|---|
-| `CLIPSTAR_VERSION` | `1.0.1049` | Program and IPC version label |
+| `CLIPSTAR_VERSION` | `1.0.1050` | Program and IPC version label |
 | `CS_MAX_HISTORY` | `5000` | Maximum ordinary unpinned history and selection capacity |
 | `CS_PREVIEW_LEN` | `4096` | Maximum preview bytes |
 | `CS_SHARE_PROTOCOL_VERSION` | `5` | TUI/daemon socket protocol |

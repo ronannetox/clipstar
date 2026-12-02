@@ -1549,39 +1549,15 @@ void search_transpose(void) {
 void action_toggle_pin(void) {
     if (g_nclips == 0 || g_cursor < 0 || g_cursor >= g_nclips) return;
     Clip *c = &g_clips[g_cursor];
+    int64_t cursor_id = c->id;
 
-    if (!c->starred) {
-        int count = db_count_pinned_clips();
-        if (count >= 5) {
-            set_status_msg(" Cannot pin more than 5 items. ");
-            return;
-        }
+    int rc = cs_core_toggle_pin(&g_core, cursor_id, 5, NULL);
+    if (rc == 0) {
+        set_status_msg(" Cannot pin more than 5 items. ");
+        return;
     }
+    if (rc < 0) return;
 
-    int64_t cursor_id = c->id; 
-
-    sqlite3_stmt *stmt = NULL;
-    if (c->starred) {
-        if (sqlite3_prepare_v2(g_db,
-            "UPDATE clips SET starred = 0, pinned_at = 0 WHERE id = ?;",
-            -1, &stmt, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(stmt, 1, c->id);
-            sqlite3_step(stmt);
-            sqlite3_finalize(stmt);
-        }
-    } else {
-        if (sqlite3_prepare_v2(g_db,
-            "UPDATE clips "
-            "SET starred = 1, "
-            "    pinned_at = (SELECT COALESCE(MAX(pinned_at), 0) + 1 FROM clips) "
-            "WHERE id = ?;",
-            -1, &stmt, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(stmt, 1, c->id);
-            sqlite3_step(stmt);
-            sqlite3_finalize(stmt);
-        }
-    }
-    
     clips_load();
 
     for (int i = 0; i < g_nclips; i++) {
@@ -1646,13 +1622,6 @@ void action_delete(void) {
 }
 
 void db_touch_clip(int64_t id) {
-    sqlite3_stmt *stmt = NULL;
-    const char *sql = "UPDATE clips SET timestamp = CAST(strftime('%s', 'now') AS INTEGER) WHERE id = ?;";
-    
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_int64(stmt, 1, id);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
+    cs_core_touch_clip(&g_core, id);
 }
 
