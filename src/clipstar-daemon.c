@@ -105,6 +105,10 @@ static Display              *g_dpy     = NULL;
 static Window                g_win     = None;
 
 #define CS_OPENED_PATH_TEXT_GUARD_SEC 300
+#define CS_FILE_FALLBACK_HANDOFF_SEC  15
+
+static int64_t g_last_file_clip_id    = -1;
+static int64_t g_last_file_cleared_at = 0;
 
 static void cs_sig_handler(int sig) {
     (void)sig;
@@ -122,6 +126,7 @@ static void cs_sig_handler(int sig) {
 
 static char *cs_trim_ascii_in_place(char *s);
 static void cs_percent_decode(const char *src, char *out, size_t out_size);
+static int cs_file_payload_is_cut(const unsigned char *data, size_t len);
 static char *cs_make_preview(int type, const char *text,
                              const void *blob, size_t blob_len,
                              const char *mime_type);
@@ -2280,6 +2285,8 @@ static int cs_append_text_line(char **out, size_t *out_len, size_t *out_cap,
     return 1;
 }
 
+static void cs_strip_trailing_slashes(char *s);
+
 static int cs_is_file_payload_header_line_daemon(const char *line) {
     if (!line) return 0;
 
@@ -2315,10 +2322,13 @@ static char *cs_plain_file_paths_from_clipboard_text_alloc(const char *text,
         }
 
         const char *src = NULL;
+        int is_uri = 0;
         if (strncmp(trimmed, "file://localhost/", 17) == 0) {
             src = trimmed + strlen("file://localhost");
+            is_uri = 1;
         } else if (strncmp(trimmed, "file://", 7) == 0) {
             src = trimmed + 7;
+            is_uri = 1;
         } else if (trimmed[0] == '/') {
             src = trimmed;
         }
@@ -2330,13 +2340,19 @@ static char *cs_plain_file_paths_from_clipboard_text_alloc(const char *text,
         }
 
         char decoded[4096];
-        cs_percent_decode(src, decoded, sizeof(decoded));
+        if (is_uri) {
+            cs_percent_decode(src, decoded, sizeof(decoded));
+        } else {
+            snprintf(decoded, sizeof(decoded), "%s", src);
+        }
 
         if (!decoded[0]) {
             if (strict) { failed = 1; break; }
             line = strtok_r(NULL, "\n", &saveptr);
             continue;
         }
+
+        cs_strip_trailing_slashes(decoded);
 
         if (!cs_append_text_line(&out, &out_len, &out_cap, decoded)) {
             failed = 1;
@@ -2595,8 +2611,118 @@ static int cs_text_matches_opened_path_guard(const char *text, size_t len) {
     return same;
 }
 
-static int cs_should_ignore_file_text_fallback(const char *text, size_t len) {
-    return cs_text_matches_opened_path_guard(text, len);
+static int cs_clip_is_file_item(int64_t clip_id) {
+    if (!g_db || clip_id < 0) return 0;
+
+    sqlite3_stmt *stmt = NULL;
+    int is_file = 0;
+    if (sqlite3_prepare_v2(g_db,
+        "SELECT type, COALESCE(mime_type, '') FROM clips WHERE id = ?;",
+        -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, clip_id);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            int type = sqlite3_column_int(stmt, 0);
+            const char *mime = (const char *)sqlite3_column_text(stmt, 1);
+            if (type == CS_TYPE_FILE || type == CS_TYPE_FOLDER ||
+                (type == CS_TYPE_MULTI && !cs_mime_is_multi_url(mime))) {
+                is_file = 1;
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+    return is_file;
+}
+
+static char *cs_clip_get_file_paths_alloc(int64_t clip_id) {
+    if (!g_db || clip_id < 0) return NULL;
+
+    sqlite3_stmt *stmt = NULL;
+    char *paths = NULL;
+    if (sqlite3_prepare_v2(g_db,
+        "SELECT type, COALESCE(mime_type, ''), COALESCE(text, '') "
+        "FROM clips WHERE id = ?;",
+        -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, clip_id);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            int type = sqlite3_column_int(stmt, 0);
+            const char *mime = (const char *)sqlite3_column_text(stmt, 1);
+            const char *text = (const char *)sqlite3_column_text(stmt, 2);
+            if (text && text[0] &&
+                (type == CS_TYPE_FILE || type == CS_TYPE_FOLDER ||
+                 (type == CS_TYPE_MULTI && !cs_mime_is_multi_url(mime)))) {
+                paths = cs_plain_file_paths_from_clipboard_text_alloc(
+                    text, strlen(text), 0);
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+    return paths;
+}
+
+static void cs_clear_last_file_clip(void) {
+    g_last_file_clip_id = -1;
+    g_last_file_cleared_at = 0;
+}
+
+static void cs_note_clipboard_cleared(void) {
+    if (!g_db) return;
+    int64_t active_id = (int64_t)cs_db_get_active_clip_id(g_db);
+    if (active_id >= 0 && cs_clip_is_file_item(active_id)) {
+        g_last_file_clip_id = active_id;
+        g_last_file_cleared_at = (int64_t)time(NULL);
+    }
+}
+
+static int cs_text_matches_active_file_clip(const char *text, size_t len,
+                                            int64_t *restore_id_out) {
+    if (restore_id_out) *restore_id_out = -1;
+    if (!text || len == 0 || !g_db)
+        return 0;
+
+    char *text_paths = cs_plain_file_paths_from_clipboard_text_alloc(text, len, 1);
+    if (!text_paths)
+        return 0;
+
+    int64_t candidate_id = (int64_t)cs_db_get_active_clip_id(g_db);
+    int from_handoff = 0;
+
+    if (candidate_id < 0 && g_last_file_clip_id >= 0 && g_last_file_cleared_at > 0) {
+        int64_t now = (int64_t)time(NULL);
+        if (now >= g_last_file_cleared_at &&
+            now - g_last_file_cleared_at <= CS_FILE_FALLBACK_HANDOFF_SEC) {
+            candidate_id = g_last_file_clip_id;
+            from_handoff = 1;
+        } else {
+            cs_clear_last_file_clip();
+        }
+    }
+
+    int matched = 0;
+    if (candidate_id >= 0) {
+        char *clip_paths = cs_clip_get_file_paths_alloc(candidate_id);
+        if (clip_paths && strcmp(text_paths, clip_paths) == 0) {
+            matched = 1;
+            if (from_handoff && restore_id_out)
+                *restore_id_out = candidate_id;
+        }
+        free(clip_paths);
+    }
+
+    free(text_paths);
+    return matched;
+}
+
+static int cs_should_ignore_file_text_fallback(const char *text, size_t len,
+                                               int64_t *restore_id_out) {
+    if (restore_id_out) *restore_id_out = -1;
+    if (!text || len == 0) return 0;
+    if (cs_file_payload_is_cut((const unsigned char *)text, len))
+        return 0;
+
+    if (cs_text_matches_opened_path_guard(text, len))
+        return 1;
+
+    return cs_text_matches_active_file_clip(text, len, restore_id_out);
 }
 
 static int cs_mkdir_p(const char *path) {
@@ -2678,7 +2804,9 @@ static void cs_percent_decode(const char *src, char *out, size_t out_size) {
     char *dst = out;
     const char *end = out + out_size - 1;
     while (*src && dst < end) {
-        if (*src == '%' && src[1] && src[2]) {
+        if (*src == '%' &&
+            isxdigit((unsigned char)src[1]) &&
+            isxdigit((unsigned char)src[2])) {
             char hex[3] = { src[1], src[2], '\0' };
             *dst++ = (char)strtol(hex, NULL, 16);
             src += 3;
@@ -3275,6 +3403,7 @@ static Atom *cs_get_targets(int *n_targets) {
     }
     
     memcpy(targets, data, len);
+    free(data);
     *n_targets = n;
     return targets;
 }
@@ -3288,6 +3417,7 @@ static int cs_targets_contain(Atom *targets, int n, Atom a) {
 static void cs_process_clipboard(void) {
     Window owner = XGetSelectionOwner(g_dpy, CS_ATOM_CLIPBOARD);
     if (owner == None) {
+        cs_note_clipboard_cleared();
         cs_db_set_active_clip_id(g_db, -1);
         return;
     }
@@ -3298,6 +3428,7 @@ static void cs_process_clipboard(void) {
     int n_targets = 0;
     Atom *targets = cs_get_targets(&n_targets);
     if (!targets) {
+        cs_note_clipboard_cleared();
         cs_db_set_active_clip_id(g_db, -1);
         return;
     }
@@ -3312,10 +3443,18 @@ static void cs_process_clipboard(void) {
     if (file_target != None) {
         size_t len = 0;
         unsigned char *data = cs_request_target(file_target, &len);
+        if ((!data || len == 0) &&
+            file_target == CS_ATOM_GNOME_FILES &&
+            cs_targets_contain(targets, n_targets, CS_ATOM_URI_LIST)) {
+            free(data);
+            file_target = CS_ATOM_URI_LIST;
+            data = cs_request_target(file_target, &len);
+        }
         if (data && len > 0) {
             if (file_target == CS_ATOM_GNOME_FILES &&
                 cs_file_payload_is_cut(data, len)) {
                 LOG("cut file/folder detected, skipping insertion");
+                cs_clear_last_file_clip();
                 cs_db_set_active_clip_id(g_db, -1);
                 free(data);
                 free(targets);
@@ -3330,6 +3469,20 @@ static void cs_process_clipboard(void) {
                                   cs_uri_list_contains_file_uri((char *)data);
 
             if (is_file_payload) {
+                int64_t restore_id = -1;
+                if (file_target == CS_ATOM_URI_LIST &&
+                    cs_text_matches_active_file_clip((char *)data, len, &restore_id)) {
+                    if (restore_id >= 0) {
+                        cs_db_set_active_clip_id(g_db, restore_id);
+                        g_last_file_clip_id = restore_id;
+                        g_last_file_cleared_at = 0;
+                    }
+                    LOG("text/uri-list fallback matches active file item, preserving it");
+                    free(data);
+                    free(targets);
+                    return;
+                }
+
                 int has_dir = 0, has_file = 0;
                 char *payload = strndup((char *)data, len);
                 if (payload) {
@@ -3340,8 +3493,11 @@ static void cs_process_clipboard(void) {
                         line = cs_trim_ascii_in_place(line);
 
                         if (line && strncmp(line, "file://", 7) == 0) {
+                            const char *uri_path = (strncmp(line, "file://localhost/", 17) == 0)
+                                                   ? line + strlen("file://localhost")
+                                                   : line + 7;
                             char decoded[4096];
-                            cs_percent_decode(line + 7, decoded, sizeof(decoded));
+                            cs_percent_decode(uri_path, decoded, sizeof(decoded));
                             struct stat st;
                             if (stat(decoded, &st) == 0) {
                                 if (S_ISDIR(st.st_mode)) has_dir = 1;
@@ -3378,17 +3534,27 @@ static void cs_process_clipboard(void) {
                     item_type = (has_dir && !has_file) ? CS_TYPE_FOLDER : CS_TYPE_FILE;
                 }
 
-                if (cs_db_insert(item_type, (char *)data, NULL, 0, mime) >= 0) {
+                int64_t saved_id = cs_db_insert(item_type, (char *)data, NULL, 0, mime);
+                if (saved_id >= 0) {
                     accepted_clip = 1;
+                    g_last_file_clip_id = saved_id;
+                    g_last_file_cleared_at = 0;
                 }
             } else {
                 int64_t edited_id = -1;
+                int64_t restore_id = -1;
                 if (cs_take_edited_text_guard((char *)data, len, &edited_id)) {
+                    cs_clear_last_file_clip();
                     cs_db_set_active_clip_id(g_db, edited_id);
                     accepted_clip = 1;
                     LOG("edited textual item synchronized without creating a duplicate");
-                } else if (cs_should_ignore_file_text_fallback((char *)data, len)) {
-                    LOG("file/folder text fallback detected after xdg-open, preserving active file item");
+                } else if (cs_should_ignore_file_text_fallback((char *)data, len, &restore_id)) {
+                    if (restore_id >= 0) {
+                        cs_db_set_active_clip_id(g_db, restore_id);
+                        g_last_file_clip_id = restore_id;
+                        g_last_file_cleared_at = 0;
+                    }
+                    LOG("file/folder text fallback detected, preserving active file item");
                     free(data);
                     free(targets);
                     return;
@@ -3400,12 +3566,16 @@ static void cs_process_clipboard(void) {
                         const char *url_mime = (type == CS_TYPE_MULTI)
                             ? CS_MIME_MULTI_URL : "text/plain;charset=utf-8";
 
-                        if (cs_db_insert(type, urls, NULL, 0, url_mime) >= 0)
+                        if (cs_db_insert(type, urls, NULL, 0, url_mime) >= 0) {
                             accepted_clip = 1;
+                            cs_clear_last_file_clip();
+                        }
                         free(urls);
                     } else {
-                        if (cs_db_insert(CS_TYPE_TEXT, (char *)data, NULL, 0, "text/plain;charset=utf-8") >= 0)
+                        if (cs_db_insert(CS_TYPE_TEXT, (char *)data, NULL, 0, "text/plain;charset=utf-8") >= 0) {
                             accepted_clip = 1;
+                            cs_clear_last_file_clip();
+                        }
                     }
                 }
             }
@@ -3452,8 +3622,10 @@ static void cs_process_clipboard(void) {
             size_t len = 0;
             unsigned char *data = cs_request_target(img_target, &len);
             if (data && len > 0) {
-                if (cs_db_insert(CS_TYPE_IMAGE, NULL, data, len, img_mime) >= 0)
+                if (cs_db_insert(CS_TYPE_IMAGE, NULL, data, len, img_mime) >= 0) {
                     accepted_clip = 1;
+                    cs_clear_last_file_clip();
+                }
                 cs_db_prune();
                 free(data);
             }
@@ -3469,18 +3641,26 @@ static void cs_process_clipboard(void) {
             unsigned char *data = cs_request_target(text_target, &len);
             if (data && len > 0) {
                 int64_t edited_id = -1;
+                int64_t restore_id = -1;
                 if (cs_take_edited_text_guard((char *)data, len, &edited_id)) {
+                    cs_clear_last_file_clip();
                     cs_db_set_active_clip_id(g_db, edited_id);
                     accepted_clip = 1;
                     LOG("edited textual item synchronized without creating a duplicate");
-                } else if (cs_should_ignore_file_text_fallback((char *)data, len)) {
-                    LOG("file/folder text fallback detected, preserving active file item");
+                } else if (cs_file_payload_is_cut(data, len)) {
+                    LOG("cut file/folder text fallback detected, skipping insertion");
+                    cs_clear_last_file_clip();
+                    cs_db_set_active_clip_id(g_db, -1);
                     free(data);
                     free(targets);
                     return;
-                } else if (cs_file_payload_is_cut(data, len)) {
-                    LOG("cut file/folder text fallback detected, skipping insertion");
-                    cs_db_set_active_clip_id(g_db, -1);
+                } else if (cs_should_ignore_file_text_fallback((char *)data, len, &restore_id)) {
+                    if (restore_id >= 0) {
+                        cs_db_set_active_clip_id(g_db, restore_id);
+                        g_last_file_clip_id = restore_id;
+                        g_last_file_cleared_at = 0;
+                    }
+                    LOG("file/folder text fallback detected, preserving active file item");
                     free(data);
                     free(targets);
                     return;
@@ -3492,12 +3672,16 @@ static void cs_process_clipboard(void) {
                         const char *url_mime = (type == CS_TYPE_MULTI)
                             ? CS_MIME_MULTI_URL : "text/plain;charset=utf-8";
 
-                        if (cs_db_insert(type, urls, NULL, 0, url_mime) >= 0)
+                        if (cs_db_insert(type, urls, NULL, 0, url_mime) >= 0) {
                             accepted_clip = 1;
+                            cs_clear_last_file_clip();
+                        }
                         free(urls);
                     } else {
-                        if (cs_db_insert(CS_TYPE_TEXT, (char *)data, NULL, 0, "text/plain;charset=utf-8") >= 0)
+                        if (cs_db_insert(CS_TYPE_TEXT, (char *)data, NULL, 0, "text/plain;charset=utf-8") >= 0) {
                             accepted_clip = 1;
+                            cs_clear_last_file_clip();
+                        }
                     }
                 }
                 cs_db_prune();
@@ -3505,8 +3689,10 @@ static void cs_process_clipboard(void) {
             }
         }
     }
-    if (!accepted_clip)
+    if (!accepted_clip) {
+        cs_note_clipboard_cleared();
         cs_db_set_active_clip_id(g_db, -1);
+    }
 
     free(targets);
 }

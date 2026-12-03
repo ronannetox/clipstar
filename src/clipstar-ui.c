@@ -173,7 +173,7 @@ void draw_marquee(WINDOW *win, int row, int x, int width,
     mvwaddstr_slice(win, row, x, text, state->offset, width);
 }
 
-static void mvwaddstr_trunc_highlight(
+void mvwaddstr_trunc_highlight(
     WINDOW *win, int y, int x,
     const char *str, int width,
     attr_t base_attr,
@@ -236,6 +236,162 @@ static void mvwaddstr_trunc_highlight(
     for (; cols < width; cols++) waddch(win, ' ');
 }
 
+void draw_search_input_bar(WINDOW *win, int y, int x, int width,
+                           const char *prefix,
+                           const char *query, int len, int pos,
+                           int *view_start_byte,
+                           int show_cursor, int color_pair) {
+    if (!win || width <= 0) return;
+    if (!prefix) prefix = "";
+    if (!query) { query = ""; len = 0; pos = 0; }
+    if (len < 0) len = 0;
+    if (pos < 0) pos = 0;
+    if (pos > len) pos = len;
+
+    wattron(win, COLOR_PAIR(color_pair) | A_BOLD);
+
+    int prefix_cols = text_display_width(prefix);
+    if (prefix_cols >= width) {
+        mvwaddstr_trunc(win, y, x, prefix, width);
+        wattroff(win, COLOR_PAIR(color_pair) | A_BOLD);
+        return;
+    }
+
+    mvwaddstr_trunc(win, y, x, prefix, prefix_cols);
+
+    int avail = width - prefix_cols - 1;
+    if (avail <= 0) {
+        if (prefix_cols < width) {
+            wmove(win, y, x + prefix_cols);
+            waddch(win, ' ');
+        }
+        wattroff(win, COLOR_PAIR(color_pair) | A_BOLD);
+        return;
+    }
+
+    int local_vs = view_start_byte ? *view_start_byte : 0;
+    if (local_vs < 0 || local_vs > len) local_vs = 0;
+
+    mbstate_t st = {0};
+    const char *p = query;
+    int cur_disp = 0;
+    int byte_pos = 0;
+    while (byte_pos < pos && *p) {
+        wchar_t wc;
+        size_t n = mbrtowc(&wc, p, (size_t)(len - byte_pos), &st);
+        if (n == (size_t)-1 || n == (size_t)-2 || n == 0) {
+            memset(&st, 0, sizeof(st));
+            p++;
+            byte_pos++;
+            continue;
+        }
+        int w = wcwidth(wc);
+        if (w < 0) w = 0;
+        cur_disp += w;
+        p += n;
+        byte_pos += (int)n;
+    }
+
+    {
+        mbstate_t st2 = {0};
+        const char *q = query;
+        int vs_disp = 0;
+        int vb = 0;
+        while (vb < local_vs && *q) {
+            wchar_t wc;
+            size_t n = mbrtowc(&wc, q, (size_t)(len - vb), &st2);
+            if (n == (size_t)-1 || n == (size_t)-2 || n == 0) {
+                memset(&st2, 0, sizeof(st2));
+                q++;
+                vb++;
+                continue;
+            }
+            int w = wcwidth(wc);
+            if (w < 0) w = 0;
+            vs_disp += w;
+            q += n;
+            vb += (int)n;
+        }
+
+        if (cur_disp < vs_disp) local_vs = 0;
+        if (cur_disp - vs_disp >= avail) {
+            int want_vs_disp = cur_disp - (avail - 1);
+            local_vs = 0;
+            mbstate_t st3 = {0};
+            const char *r = query;
+            int rb = 0;
+            int rd = 0;
+            while (*r && rd < want_vs_disp) {
+                wchar_t wc;
+                size_t n = mbrtowc(&wc, r, (size_t)(len - rb), &st3);
+                if (n == (size_t)-1 || n == (size_t)-2 || n == 0) {
+                    memset(&st3, 0, sizeof(st3));
+                    r++;
+                    rb++;
+                    continue;
+                }
+                int w = wcwidth(wc);
+                if (w < 0) w = 0;
+                if (rd + w > want_vs_disp) break;
+                rd += w;
+                r += n;
+                rb += (int)n;
+            }
+            local_vs = rb;
+        }
+
+        if (local_vs > len) local_vs = 0;
+    }
+
+    if (view_start_byte) *view_start_byte = local_vs;
+
+    wmove(win, y, x + prefix_cols);
+    mbstate_t st2 = {0};
+    p = query + local_vs;
+    int byte_off = local_vs;
+    int rendered_cols = 0;
+    int cursor_drawn = 0;
+
+    while (*p && rendered_cols < avail) {
+        wchar_t wc;
+        size_t n = mbrtowc(&wc, p, (size_t)(len - byte_off), &st2);
+        if (n == (size_t)-1 || n == (size_t)-2 || n == 0) {
+            memset(&st2, 0, sizeof(st2));
+            p++;
+            byte_off++;
+            continue;
+        }
+        int w = wcwidth(wc);
+        if (w < 0) w = 0;
+        if (rendered_cols + w > avail) break;
+
+        int at_cursor = (show_cursor && byte_off == pos && !cursor_drawn);
+        if (at_cursor) wattron(win, A_UNDERLINE);
+
+        waddnstr(win, p, (int)n);
+        rendered_cols += w;
+
+        if (at_cursor) {
+            cursor_drawn = 1;
+            wattroff(win, A_UNDERLINE);
+        }
+
+        p += n;
+        byte_off += (int)n;
+    }
+
+    if (show_cursor && !cursor_drawn && rendered_cols < avail) {
+        wattron(win, A_UNDERLINE);
+        waddch(win, ' ');
+        wattroff(win, A_UNDERLINE);
+        rendered_cols++;
+    }
+
+    for (; rendered_cols < avail + 1; rendered_cols++) waddch(win, ' ');
+
+    wattroff(win, COLOR_PAIR(color_pair) | A_BOLD);
+}
+
 static void draw_header(WINDOW *win, int cols) {
     int header_pair = g_search_active ? CP_SEARCH_HEADER : CP_HEADER;
 
@@ -249,132 +405,18 @@ static void draw_header(WINDOW *win, int cols) {
         wattroff(win, COLOR_PAIR(header_pair) | A_BOLD);
         return;
     }
+    wattroff(win, COLOR_PAIR(header_pair) | A_BOLD);
 
     char prefix[128];
     snprintf(prefix, sizeof(prefix),
              " clipstar  —  %d/%d items  —  Search: ",
              g_nclips, g_total_clips);
 
-    int prefix_cols = 0;
-    mbstate_t st_pref = {0};
-    for (const char *ptr = prefix; *ptr; ) {
-        wchar_t wc = L'\0';
-        size_t n = mbrtowc(&wc, ptr, MB_CUR_MAX, &st_pref);
-        if (n == (size_t)-1 || n == (size_t)-2 || n == 0) { 
-            ptr++; 
-            prefix_cols++; 
-            continue; 
-        }
-	
-        int w = wcwidth(wc); 
-        if (w > 0) prefix_cols += w;
-        ptr += n;
-    }
-    
-    if (prefix_cols >= cols) {
-        mvwaddstr_trunc(win, 0, 0, prefix, cols);
-        wattroff(win, COLOR_PAIR(header_pair) | A_BOLD);
-        return;
-    }
-
-    mvwaddstr_trunc(win, 0, 0, prefix, prefix_cols);
-
-    int avail = cols - prefix_cols - 1; 
-    if (avail <= 0) { wattroff(win, COLOR_PAIR(header_pair) | A_BOLD); return; }
-
-    mbstate_t st = {0};
-    const char *p = g_search_query;
-    int cur_disp = 0;   
-    int byte_pos = 0;
-    while (byte_pos < g_search_pos && *p) {
-        wchar_t wc;
-        size_t n = mbrtowc(&wc, p, (size_t)(g_search_len - byte_pos), &st);
-        if (n == (size_t)-1 || n == (size_t)-2 || n == 0) { p++; byte_pos++; continue; }
-        int w = wcwidth(wc); if (w < 0) w = 0;
-        cur_disp += w;
-        p += n; byte_pos += (int)n;
-    }
-
-    #define view_start_byte g_search_view_start_byte
-
-    {
-        mbstate_t st2 = {0};
-        const char *q = g_search_query;
-        int vs_disp = 0;
-        int vb = 0;
-        while (vb < view_start_byte && *q) {
-            wchar_t wc;
-            size_t n = mbrtowc(&wc, q, (size_t)(g_search_len - vb), &st2);
-            if (n == (size_t)-1 || n == (size_t)-2 || n == 0) { q++; vb++; continue; }
-            int w = wcwidth(wc); if (w < 0) w = 0;
-            vs_disp += w; q += n; vb += (int)n;
-        }
-	
-        if (cur_disp < vs_disp) view_start_byte = 0;
-        if (cur_disp - vs_disp >= avail) {
-            int want_vs_disp = cur_disp - (avail - 1);
-            view_start_byte = 0;
-            mbstate_t st3 = {0};
-            const char *r = g_search_query; int rb = 0; int rd = 0;
-            while (*r && rd < want_vs_disp) {
-                wchar_t wc;
-                size_t n = mbrtowc(&wc, r, (size_t)(g_search_len - rb), &st3);
-                if (n == (size_t)-1 || n == (size_t)-2 || n == 0) { r++; rb++; continue; }
-                int w = wcwidth(wc); if (w < 0) w = 0;
-                if (rd + w > want_vs_disp) break;
-                rd += w; r += n; rb += (int)n;
-            }
-	    
-            view_start_byte = rb;
-        }
-	
-        if (view_start_byte > g_search_len) view_start_byte = 0;
-    }
-
-    wmove(win, 0, prefix_cols);
-    mbstate_t st2 = {0};
-    p = g_search_query + view_start_byte;
-    int byte_off = view_start_byte;
-    int rendered_cols = 0;
-
-    int cursor_drawn = 0;
-    while (*p && rendered_cols < avail) {
-
-        if (g_search_active && g_main_cursor_visible &&
-            byte_off == g_search_pos && !cursor_drawn) {
-            wattron(win, A_UNDERLINE);
-        }
-
-        wchar_t wc;
-        size_t n = mbrtowc(&wc, p, (size_t)(g_search_len - byte_off), &st2);
-        if (n == (size_t)-1 || n == (size_t)-2 || n == 0) { p++; byte_off++; continue; }
-        int w = wcwidth(wc); if (w < 0) w = 0;
-        if (rendered_cols + w > avail) break;
-
-        waddnstr(win, p, (int)n);
-        rendered_cols += w;
-
-        if (g_search_active && g_main_cursor_visible &&
-            byte_off == g_search_pos && !cursor_drawn) {
-            cursor_drawn = 1;
-            wattroff(win, A_UNDERLINE);
-        }
-
-        p += n; byte_off += (int)n;
-    }
-    
-    if (g_search_active && g_main_cursor_visible &&
-        !cursor_drawn && rendered_cols < avail) {
-        wattron(win, A_UNDERLINE);
-        waddch(win, ' ');
-        wattroff(win, A_UNDERLINE);
-        rendered_cols++;
-    }
-
-    for (; rendered_cols < avail + 1; rendered_cols++) waddch(win, ' ');
-
-    wattroff(win, COLOR_PAIR(header_pair) | A_BOLD);
-    #undef view_start_byte
+    draw_search_input_bar(win, 0, 0, cols, prefix,
+                          g_search_query, g_search_len, g_search_pos,
+                          &g_search_view_start_byte,
+                          g_search_active && g_main_cursor_visible,
+                          header_pair);
 }
 
 static void draw_list(WINDOW *win, int rows, int cols) {
@@ -651,9 +693,12 @@ static const char *main_footer_shortcuts(void) {
     return " ↑↓ Navigate  Enter Copy  Space Open  Del Delete  C-? Help  Esc Quit ";
 }
 
-const char *multi_footer_shortcuts(int is_url_list) {
+const char *multi_footer_shortcuts(int is_url_list, int search_active) {
     (void)is_url_list;
-    return " ↑↓ Navigate  Enter Copy  Space Open  Del Delete  C-? Help  Esc Close ";
+    if (search_active) {
+        return " ↑↓ Navigate  Enter Copy  Del Delete  C-? Help  Esc Clear ";
+    }
+    return " ↑↓ Navigate  Enter Copy  Space Open  Del Delete  / Search  C-? Help  Esc Close ";
 }
 
 static void draw_status(WINDOW *win, int row, int cols) {
@@ -938,6 +983,7 @@ static const char *const cs_help_main_lines[] = {
     "  Ctrl-R                       QR: one TEXT/URL or multiple TEXT",
     "  F5 or r                      Reload history",
     "  /                            Start search",
+    "  a                            About clipstar",
     "  Ctrl-?                       Open help for normal mode",
     "  Esc or q                     Quit"
 };
@@ -993,6 +1039,7 @@ static const char *const cs_help_multi_url_lines[] = {
     "  Enter                        Copy URL or selection",
     "  Space                        Open URL or selection",
     "  Delete                       Remove URL or selection",
+    "  /                            Start search (url: pre-filled)",
     "  Ctrl-G                       Shorten URL under cursor",
     "  Ctrl-R                       Generate QR for URL under cursor",
     "  Ctrl-?                       Open help for URL MULTI mode",
@@ -1015,42 +1062,96 @@ static const char *const cs_help_multi_file_lines[] = {
     "  Enter                        Copy item or selection",
     "  Space                        Open item or selection",
     "  Delete                       Remove item or selection",
+    "  /                            Start search",
     "  Ctrl-?                       Open help for FILE/FOLDER MULTI mode",
     "  Esc                          Close the MULTI window"
 };
 
-CsHelpResult dialog_show_help(CsHelpContext context, int *saved_offset) {
-    const char *const *lines = cs_help_main_lines;
-    int line_count = (int)(sizeof(cs_help_main_lines) /
-                           sizeof(cs_help_main_lines[0]));
-    const char *title = "clipstar normal shortcuts";
+static const char *const cs_help_multi_url_search_lines[] = {
+    "Result navigation",
+    "  Up / Down, Ctrl-P / Ctrl-N   Move through results",
+    "  PgUp / PgDn                  Move one result page",
+    "  Home / End                   First or last result",
+    "  Shift-Up / Shift-Down        Extend result selection",
+    "  Shift-Home / Shift-End       Select to first or last result",
+    "  Ctrl-click                   Toggle one result",
+    "",
+    "Query filters",
+    "  url:<query>                  Pre-filled by default for URL search",
+    "  term1 term2                  Match all terms in any order",
+    "",
+    "Query editing",
+    "  Left / Right, Ctrl-B / Ctrl-F  Move insertion cursor",
+    "  Ctrl-A / Ctrl-E                Start or end of query",
+    "  Alt-B / Alt-F                  Move by word",
+    "  Backspace / Ctrl-H             Delete previous character",
+    "  Ctrl-D                         Delete next character",
+    "  Ctrl-W / Alt-Backspace         Delete previous word",
+    "  Alt-D                          Delete next word",
+    "  Ctrl-K / Ctrl-U                Delete to end or start",
+    "  Ctrl-Y                         Restore killed text",
+    "  Ctrl-T                         Transpose characters",
+    "",
+    "Result actions",
+    "  Enter                        Copy URL or selection",
+    "  Delete                       Remove URL or selection",
+    "  Ctrl-G                       Shorten URL under cursor",
+    "  Ctrl-R                       Generate QR for URL under cursor",
+    "  Ctrl-?                       Open help for URL MULTI search",
+    "  Esc                          Clear selection or exit search"
+};
 
-    if (context == CS_HELP_SEARCH) {
-        lines = cs_help_search_lines;
-        line_count = (int)(sizeof(cs_help_search_lines) /
-                           sizeof(cs_help_search_lines[0]));
-        title = "clipstar search shortcuts";
-    } else if (context == CS_HELP_MULTI_URL) {
-        lines = cs_help_multi_url_lines;
-        line_count = (int)(sizeof(cs_help_multi_url_lines) /
-                           sizeof(cs_help_multi_url_lines[0]));
-        title = "clipstar URL MULTI shortcuts";
-    } else if (context == CS_HELP_MULTI_FILES) {
-        lines = cs_help_multi_file_lines;
-        line_count = (int)(sizeof(cs_help_multi_file_lines) /
-                           sizeof(cs_help_multi_file_lines[0]));
-        title = "clipstar FILE/FOLDER MULTI shortcuts";
-    }
+static const char *const cs_help_multi_file_search_lines[] = {
+    "Result navigation",
+    "  Up / Down, Ctrl-P / Ctrl-N   Move through results",
+    "  PgUp / PgDn                  Move one result page",
+    "  Home / End                   First or last result",
+    "  Shift-Up / Shift-Down        Extend result selection",
+    "  Shift-Home / Shift-End       Select to first or last result",
+    "  Ctrl-click                   Toggle one result",
+    "",
+    "Query filters",
+    "  term1 term2                  Match all terms in any order",
+    "",
+    "Query editing",
+    "  Left / Right, Ctrl-B / Ctrl-F  Move insertion cursor",
+    "  Ctrl-A / Ctrl-E                Start or end of query",
+    "  Alt-B / Alt-F                  Move by word",
+    "  Backspace / Ctrl-H             Delete previous character",
+    "  Ctrl-D                         Delete next character",
+    "  Ctrl-W / Alt-Backspace         Delete previous word",
+    "  Alt-D                          Delete next word",
+    "  Ctrl-K / Ctrl-U                Delete to end or start",
+    "  Ctrl-Y                         Restore killed text",
+    "  Ctrl-T                         Transpose characters",
+    "",
+    "Result actions",
+    "  Enter                        Copy item or selection",
+    "  Delete                       Remove item or selection",
+    "  Ctrl-?                       Open help for FILE/FOLDER MULTI search",
+    "  Esc                          Clear selection or exit search"
+};
 
+static CsHelpResult dialog_show_text_modal(const char *title,
+                                           const char *const *lines,
+                                           int line_count,
+                                           const char *footer_text,
+                                           int close_key,
+                                           int close_key_alt,
+                                           int *saved_offset) {
     int offset = saved_offset ? *saved_offset : 0;
     CsHelpResult result = CS_HELP_RESULT_CLOSED;
-    WINDOW *help = NULL;
+    WINDOW *modal = NULL;
 
     for (;;) {
         int max_line_width = text_display_width(title) + 4;
         for (int i = 0; i < line_count; i++) {
             int w = text_display_width(lines[i]) + 4;
             if (w > max_line_width) max_line_width = w;
+        }
+        if (footer_text) {
+            int fw = text_display_width(footer_text) + 4;
+            if (fw > max_line_width) max_line_width = fw;
         }
 
         int dlg_w = max_line_width;
@@ -1071,11 +1172,11 @@ CsHelpResult dialog_show_help(CsHelpContext context, int *saved_offset) {
         if (dy < 0) dy = 0;
         if (dx < 0) dx = 0;
 
-        help = newwin(dlg_h, dlg_w, dy, dx);
-        if (!help) break;
+        modal = newwin(dlg_h, dlg_w, dy, dx);
+        if (!modal) break;
 
-        keypad(help, TRUE);
-        wtimeout(help, -1);
+        keypad(modal, TRUE);
+        wtimeout(modal, -1);
 
         int content_rows = dlg_h - 3;
         if (content_rows < 1) content_rows = 1;
@@ -1084,48 +1185,68 @@ CsHelpResult dialog_show_help(CsHelpContext context, int *saved_offset) {
         if (offset > max_offset) offset = max_offset;
         if (offset < 0) offset = 0;
 
-        werase(help);
-        wattron(help, COLOR_PAIR(CP_HEADER) | A_BOLD);
-        box(help, 0, 0);
+        werase(modal);
+        wattron(modal, COLOR_PAIR(CP_HEADER) | A_BOLD);
+        box(modal, 0, 0);
         char title_buf[128];
         snprintf(title_buf, sizeof(title_buf), " %s ", title);
-        mvwaddstr_trunc(help, 0, 2, title_buf, dlg_w - 4);
-        wattroff(help, COLOR_PAIR(CP_HEADER) | A_BOLD);
+        mvwaddstr_trunc(modal, 0, 2, title_buf, dlg_w - 4);
+        wattroff(modal, COLOR_PAIR(CP_HEADER) | A_BOLD);
 
         for (int row = 0; row < content_rows; row++) {
             int idx = offset + row;
             int y = 1 + row;
-            mvwhline(help, y, 1, ' ', dlg_w - 2);
+            mvwhline(modal, y, 1, ' ', dlg_w - 2);
             if (idx >= line_count) continue;
 
             const char *line = lines[idx];
             int category = line[0] != '\0' && line[0] != ' ';
             if (category)
-                wattron(help, COLOR_PAIR(CP_TYPE_URL) | A_BOLD);
+                wattron(modal, COLOR_PAIR(CP_TYPE_URL) | A_BOLD);
             else
-                wattron(help, COLOR_PAIR(CP_NORMAL));
+                wattron(modal, COLOR_PAIR(CP_NORMAL));
 
-            mvwaddstr_trunc(help, y, 2, line, dlg_w - 4);
+            mvwaddstr_trunc(modal, y, 2, line, dlg_w - 4);
 
             if (category)
-                wattroff(help, COLOR_PAIR(CP_TYPE_URL) | A_BOLD);
+                wattroff(modal, COLOR_PAIR(CP_TYPE_URL) | A_BOLD);
             else
-                wattroff(help, COLOR_PAIR(CP_NORMAL));
+                wattroff(modal, COLOR_PAIR(CP_NORMAL));
         }
 
-        wattron(help, COLOR_PAIR(CP_STATUS));
-        mvwhline(help, dlg_h - 2, 1, ' ', dlg_w - 2);
-        char help_footer[128];
-        snprintf(help_footer, sizeof(help_footer),
-                 " ↑↓ Scroll  PgUp/PgDn Page  C-?/Esc Close ");
-        mvwaddstr_trunc(help, dlg_h - 2, 2, help_footer, dlg_w - 4);
+        wattron(modal, COLOR_PAIR(CP_STATUS));
+        mvwhline(modal, dlg_h - 2, 1, ' ', dlg_w - 2);
+        mvwaddstr_trunc(modal, dlg_h - 2, 2,
+                        footer_text ? footer_text : " Esc Close ",
+                        dlg_w - 4);
         if (line_count > content_rows)
-            draw_position_right(help, dlg_h - 2, dlg_w - 1,
+            draw_position_right(modal, dlg_h - 2, dlg_w - 1,
                                 offset, max_offset + 1);
-        wattroff(help, COLOR_PAIR(CP_STATUS));
+        wattroff(modal, COLOR_PAIR(CP_STATUS));
 
-        wrefresh(help);
-        int ch = wgetch(help);
+        wrefresh(modal);
+        int ch = wgetch(modal);
+
+        if (ch == KEY_RESIZE) {
+            /* The modal does not own the geometry or contents of the
+               window below it. Return the resize event to that caller so
+               it can rebuild its complete layer before reopening. */
+            result = CS_HELP_RESULT_RESIZE;
+            delwin(modal);
+            modal = NULL;
+            if (saved_offset) *saved_offset = offset;
+            return result;
+        }
+
+        if ((close_key >= 0 && ch == close_key) ||
+            (close_key_alt >= 0 && ch == close_key_alt) ||
+            ch == 'q' || ch == 'Q' || ch == 27 ||
+            ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
+            delwin(modal);
+            modal = NULL;
+            if (saved_offset) *saved_offset = offset;
+            return result;
+        }
 
         switch (ch) {
             case KEY_UP:
@@ -1150,37 +1271,96 @@ CsHelpResult dialog_show_help(CsHelpContext context, int *saved_offset) {
             case KEY_END:
                 offset = max_offset;
                 break;
-            case KEY_RESIZE:
-                /* The modal does not own the geometry or contents of the
-                   window below it. Return the resize event to that caller so
-                   it can rebuild its complete layer before Help is reopened. */
-                result = CS_HELP_RESULT_RESIZE;
-                delwin(help);
-                help = NULL;
-                if (saved_offset) *saved_offset = offset;
-                return result;
-            case CS_KEY_HELP:
-            case 'q':
-            case 'Q':
-            case 27:
-            case '\n':
-            case '\r':
-            case KEY_ENTER:
-                delwin(help);
-                help = NULL;
-                if (saved_offset) *saved_offset = offset;
-                return result;
             default:
                 break;
         }
 
-        delwin(help);
-        help = NULL;
+        delwin(modal);
+        modal = NULL;
     }
 
-    if (help) delwin(help);
+    if (modal) delwin(modal);
     if (saved_offset) *saved_offset = offset;
     return result;
+}
+
+CsHelpResult dialog_show_help(CsHelpContext context, int *saved_offset) {
+    const char *const *lines = cs_help_main_lines;
+    int line_count = (int)(sizeof(cs_help_main_lines) /
+                           sizeof(cs_help_main_lines[0]));
+    const char *title = "clipstar normal shortcuts";
+
+    if (context == CS_HELP_SEARCH) {
+        lines = cs_help_search_lines;
+        line_count = (int)(sizeof(cs_help_search_lines) /
+                           sizeof(cs_help_search_lines[0]));
+        title = "clipstar search shortcuts";
+    } else if (context == CS_HELP_MULTI_URL) {
+        lines = cs_help_multi_url_lines;
+        line_count = (int)(sizeof(cs_help_multi_url_lines) /
+                           sizeof(cs_help_multi_url_lines[0]));
+        title = "clipstar URL MULTI shortcuts";
+    } else if (context == CS_HELP_MULTI_FILES) {
+        lines = cs_help_multi_file_lines;
+        line_count = (int)(sizeof(cs_help_multi_file_lines) /
+                           sizeof(cs_help_multi_file_lines[0]));
+        title = "clipstar FILE/FOLDER MULTI shortcuts";
+    } else if (context == CS_HELP_MULTI_URL_SEARCH) {
+        lines = cs_help_multi_url_search_lines;
+        line_count = (int)(sizeof(cs_help_multi_url_search_lines) /
+                           sizeof(cs_help_multi_url_search_lines[0]));
+        title = "clipstar URL MULTI search shortcuts";
+    } else if (context == CS_HELP_MULTI_FILES_SEARCH) {
+        lines = cs_help_multi_file_search_lines;
+        line_count = (int)(sizeof(cs_help_multi_file_search_lines) /
+                           sizeof(cs_help_multi_file_search_lines[0]));
+        title = "clipstar FILE/FOLDER MULTI search shortcuts";
+    }
+
+    return dialog_show_text_modal(
+        title, lines, line_count,
+        " ↑↓ Scroll  PgUp/PgDn Page  C-?/Esc Close ",
+        CS_KEY_HELP, -1, saved_offset);
+}
+
+CsHelpResult dialog_show_about(int *saved_offset) {
+    char version_line[128];
+    char items_line[128];
+    char db_line[1152];
+    int pinned = db_count_pinned_clips();
+
+    snprintf(version_line, sizeof(version_line),
+             "  Version:      %s", CLIPSTAR_VERSION);
+    snprintf(items_line, sizeof(items_line),
+             "  History:      %d stored items (%d/5 pinned, max %d)",
+             g_total_clips, pinned, CS_MAX_HISTORY);
+    snprintf(db_line, sizeof(db_line),
+             "  Database:     %s", g_db_path[0] ? g_db_path : "(unknown)");
+
+    const char *lines[] = {
+        "clipstar",
+        "  Fast, keyboard-driven clipboard history manager",
+        "  for X11 and Wayland (via XWayland).",
+        "",
+        "Application",
+        "  Name:         clipstar",
+        version_line,
+        "  Creator:      Ronan Neto <ronannetox@gmail.com>",
+        "  Copyright:    Copyright (C) 2026 Ronan Neto",
+        "  License:      GNU GPL v3.0 or later",
+        "  Repository:   https://github.com/ronannetox/clipstar",
+        "",
+        "Runtime",
+        "  Interface:    ncurses TUI + SQLite WAL daemon",
+        items_line,
+        db_line
+    };
+
+    int line_count = (int)(sizeof(lines) / sizeof(lines[0]));
+    return dialog_show_text_modal(
+        "About clipstar", lines, line_count,
+        " ↑↓ Scroll  a/Esc/Enter Close ",
+        CS_KEY_ABOUT, 'A', saved_offset);
 }
 
 static int confirm_delete(void) {
@@ -1255,23 +1435,22 @@ void init_colors(void) {
     init_pair(CP_FOOTER_EXPIRY,    COLOR_YELLOW, COLOR_BLACK);
 }
 
-static int sq_prev_cp(int pos) {
+static int sq_prev_cp_buf(const char *buf, int pos) {
     if (pos <= 0) return 0;
     pos--;
-    while (pos > 0 && ((unsigned char)g_search_query[pos] & 0xC0) == 0x80)
+    while (pos > 0 && ((unsigned char)buf[pos] & 0xC0) == 0x80)
         pos--;
     return pos;
 }
 
-static int sq_next_cp(int pos) {
-    if (pos >= g_search_len) return g_search_len;
+static int sq_next_cp_buf(const char *buf, int len, int pos) {
+    if (pos >= len) return len;
     mbstate_t st = {0};
-    size_t n = mbrtowc(NULL, g_search_query + pos,
-                       (size_t)(g_search_len - pos), &st);
+    size_t n = mbrtowc(NULL, buf + pos, (size_t)(len - pos), &st);
     if (n == (size_t)-1 || n == (size_t)-2 || n == 0)
         n = 1;
     pos += (int)n;
-    if (pos > g_search_len) pos = g_search_len;
+    if (pos > len) pos = len;
     return pos;
 }
 
@@ -1280,25 +1459,238 @@ static int sq_is_word_sep(unsigned char c) {
     return strchr("+-=_/\\.,;:!?@#$%^&()[]{}><|~`\"'*", (char)c) != NULL;
 }
 
-static int sq_is_word(int pos) {
-    if (pos < 0 || pos >= g_search_len) return 0;
-    return !sq_is_word_sep((unsigned char)g_search_query[pos]);
+static int sq_is_word_buf(const char *buf, int len, int pos) {
+    if (pos < 0 || pos >= len) return 0;
+    return !sq_is_word_sep((unsigned char)buf[pos]);
+}
+
+static int sq_word_left_buf(const char *buf, int len, int pos) {
+    while (pos > 0 && !sq_is_word_buf(buf, len, sq_prev_cp_buf(buf, pos)))
+        pos = sq_prev_cp_buf(buf, pos);
+    while (pos > 0 && sq_is_word_buf(buf, len, sq_prev_cp_buf(buf, pos)))
+        pos = sq_prev_cp_buf(buf, pos);
+    return pos;
+}
+
+static int sq_word_right_buf(const char *buf, int len, int pos) {
+    while (pos < len && !sq_is_word_buf(buf, len, pos))
+        pos = sq_next_cp_buf(buf, len, pos);
+    while (pos < len && sq_is_word_buf(buf, len, pos))
+        pos = sq_next_cp_buf(buf, len, pos);
+    return pos;
+}
+
+void cs_search_input_reset(CsSearchInput *si, const char *initial_text) {
+    if (!si) return;
+    si->query[0] = '\0';
+    si->len = 0;
+    si->pos = 0;
+    si->view_start_byte = 0;
+    si->mb_len = 0;
+    memset(&si->mb_st, 0, sizeof(si->mb_st));
+
+    if (initial_text && initial_text[0]) {
+        snprintf(si->query, sizeof(si->query), "%s", initial_text);
+        si->len = (int)strlen(si->query);
+        si->pos = si->len;
+    }
+}
+
+int cs_search_input_insert(CsSearchInput *si, int ch) {
+    if (!si) return 0;
+
+    unsigned char b = (unsigned char)ch;
+    if (ch < 0 || ch > 255 || b < 0x20 || b == 0x7F) {
+        si->mb_len = 0;
+        memset(&si->mb_st, 0, sizeof(si->mb_st));
+        return 0;
+    }
+
+    if (si->mb_len >= 4) {
+        si->mb_len = 0;
+        memset(&si->mb_st, 0, sizeof(si->mb_st));
+    }
+    si->mb_buf[si->mb_len++] = b;
+
+    wchar_t wc;
+    mbstate_t st_probe = si->mb_st;
+    size_t n = mbrtowc(&wc, (char *)si->mb_buf, (size_t)si->mb_len, &st_probe);
+
+    if (n == (size_t)-1) {
+        si->mb_len = 0;
+        memset(&si->mb_st, 0, sizeof(si->mb_st));
+        return 0;
+    }
+    if (n == (size_t)-2) {
+        return 0;
+    }
+
+    int char_bytes = (int)n;
+    if (si->len + char_bytes + 1 > CS_SEARCH_MAX) {
+        si->mb_len = 0;
+        memset(&si->mb_st, 0, sizeof(si->mb_st));
+        return 0;
+    }
+
+    memmove(si->query + si->pos + char_bytes,
+            si->query + si->pos,
+            (size_t)(si->len - si->pos + 1));
+    memcpy(si->query + si->pos, si->mb_buf, (size_t)char_bytes);
+    si->pos += char_bytes;
+    si->len += char_bytes;
+
+    si->mb_len = 0;
+    memset(&si->mb_st, 0, sizeof(si->mb_st));
+    return 1;
+}
+
+void cs_search_input_move_bol(CsSearchInput *si) {
+    if (si) si->pos = 0;
+}
+
+void cs_search_input_move_eol(CsSearchInput *si) {
+    if (si) si->pos = si->len;
+}
+
+void cs_search_input_move_left(CsSearchInput *si) {
+    if (si) si->pos = sq_prev_cp_buf(si->query, si->pos);
+}
+
+void cs_search_input_move_right(CsSearchInput *si) {
+    if (si) si->pos = sq_next_cp_buf(si->query, si->len, si->pos);
+}
+
+void cs_search_input_move_word_left(CsSearchInput *si) {
+    if (si) si->pos = sq_word_left_buf(si->query, si->len, si->pos);
+}
+
+void cs_search_input_move_word_right(CsSearchInput *si) {
+    if (si) si->pos = sq_word_right_buf(si->query, si->len, si->pos);
+}
+
+int cs_search_input_backspace(CsSearchInput *si) {
+    if (!si || si->pos == 0) return 0;
+    int prev = sq_prev_cp_buf(si->query, si->pos);
+    int del = si->pos - prev;
+    memmove(si->query + prev,
+            si->query + si->pos,
+            (size_t)(si->len - si->pos + 1));
+    si->len -= del;
+    si->pos = prev;
+    return 1;
+}
+
+int cs_search_input_delete_forward(CsSearchInput *si) {
+    if (!si || si->pos >= si->len) return 0;
+    int next = sq_next_cp_buf(si->query, si->len, si->pos);
+    int del = next - si->pos;
+    memmove(si->query + si->pos,
+            si->query + next,
+            (size_t)(si->len - next + 1));
+    si->len -= del;
+    return 1;
+}
+
+int cs_search_input_delete_word_backward(CsSearchInput *si) {
+    if (!si || si->pos == 0) return 0;
+    int target = sq_word_left_buf(si->query, si->len, si->pos);
+    int del = si->pos - target;
+    memcpy(si->kill_buf, si->query + target, (size_t)del);
+    si->kill_buf[del] = '\0';
+    memmove(si->query + target,
+            si->query + si->pos,
+            (size_t)(si->len - si->pos + 1));
+    si->len -= del;
+    si->pos = target;
+    return 1;
+}
+
+int cs_search_input_delete_word_forward(CsSearchInput *si) {
+    if (!si || si->pos >= si->len) return 0;
+    int target = sq_word_right_buf(si->query, si->len, si->pos);
+    int del = target - si->pos;
+    memcpy(si->kill_buf, si->query + si->pos, (size_t)del);
+    si->kill_buf[del] = '\0';
+    memmove(si->query + si->pos,
+            si->query + target,
+            (size_t)(si->len - target + 1));
+    si->len -= del;
+    return 1;
+}
+
+int cs_search_input_kill_eol(CsSearchInput *si) {
+    if (!si || si->pos >= si->len) return 0;
+    int del = si->len - si->pos;
+    memcpy(si->kill_buf, si->query + si->pos, (size_t)del);
+    si->kill_buf[del] = '\0';
+    si->query[si->pos] = '\0';
+    si->len = si->pos;
+    return 1;
+}
+
+int cs_search_input_kill_bol(CsSearchInput *si) {
+    if (!si || si->pos == 0) return 0;
+    memcpy(si->kill_buf, si->query, (size_t)si->pos);
+    si->kill_buf[si->pos] = '\0';
+    memmove(si->query,
+            si->query + si->pos,
+            (size_t)(si->len - si->pos + 1));
+    si->len -= si->pos;
+    si->pos = 0;
+    return 1;
+}
+
+int cs_search_input_yank(CsSearchInput *si) {
+    if (!si) return 0;
+    int ylen = (int)strlen(si->kill_buf);
+    if (ylen == 0) return 0;
+    if (si->len + ylen >= CS_SEARCH_MAX) return 0;
+    memmove(si->query + si->pos + ylen,
+            si->query + si->pos,
+            (size_t)(si->len - si->pos + 1));
+    memcpy(si->query + si->pos, si->kill_buf, (size_t)ylen);
+    si->len += ylen;
+    si->pos += ylen;
+    return 1;
+}
+
+int cs_search_input_transpose(CsSearchInput *si) {
+    if (!si || si->pos == 0 || si->len < 2) return 0;
+
+    int left_start = sq_prev_cp_buf(
+        si->query,
+        (si->pos >= si->len) ? sq_prev_cp_buf(si->query, si->pos) : si->pos);
+    int mid_start = sq_next_cp_buf(si->query, si->len, left_start);
+    int right_end = sq_next_cp_buf(si->query, si->len, mid_start);
+
+    if (left_start < 0 || right_end > si->len) return 0;
+
+    int l_len = mid_start - left_start;
+    int r_len = right_end - mid_start;
+    char l_buf[4], r_buf[4];
+    memcpy(l_buf, si->query + left_start, (size_t)l_len);
+    memcpy(r_buf, si->query + mid_start,  (size_t)r_len);
+
+    memcpy(si->query + left_start,         r_buf, (size_t)r_len);
+    memcpy(si->query + left_start + r_len, l_buf, (size_t)l_len);
+    si->pos = left_start + r_len + l_len;
+    return 1;
+}
+
+static int sq_prev_cp(int pos) {
+    return sq_prev_cp_buf(g_search_query, pos);
+}
+
+static int sq_next_cp(int pos) {
+    return sq_next_cp_buf(g_search_query, g_search_len, pos);
 }
 
 static int sq_word_left(int pos) {
-    while (pos > 0 && !sq_is_word(sq_prev_cp(pos)))
-        pos = sq_prev_cp(pos);
-    while (pos > 0 && sq_is_word(sq_prev_cp(pos)))
-        pos = sq_prev_cp(pos);
-    return pos;
+    return sq_word_left_buf(g_search_query, g_search_len, pos);
 }
 
 static int sq_word_right(int pos) {
-    while (pos < g_search_len && !sq_is_word(pos))
-        pos = sq_next_cp(pos);
-    while (pos < g_search_len && sq_is_word(pos))
-        pos = sq_next_cp(pos);
-    return pos;
+    return sq_word_right_buf(g_search_query, g_search_len, pos);
 }
 
 static void sq_changed(void) {

@@ -321,6 +321,7 @@ The database maintains a `clips_fts` FTS5 trigram table through insert, delete, 
 | `Delete` | Delete focused item or selected items after confirmation |
 | `Shift+Delete` | Delete all unpinned history after confirmation |
 | `r` / `F5` | Reload history from the database |
+| `a` / `A` | Open the About window (main window only) |
 | `Ctrl+?` | Open contextual Help |
 | `Esc` | Clear selection; otherwise quit |
 | `q` / `Q` | Quit |
@@ -371,6 +372,7 @@ The database maintains a `clips_fts` FTS5 trigram table through insert, delete, 
 | `Space` | Open focused URL in the default browser |
 | `Enter` | Copy focused URL or selected URLs as a new clipboard item |
 | `Delete` | Remove focused/selected URLs when not protected by pinning |
+| `/` | Enter fuzzy Search Mode with `url:` pre-filled by default |
 | `Ctrl+G` | Shorten only the URL under the cursor |
 | `Ctrl+R` | Generate a QR code for only the URL under the cursor |
 | `Ctrl+?` | Open URL MULTI Help |
@@ -389,6 +391,7 @@ When `Ctrl-G` or `Ctrl-R` is pressed, any local selection is cleared because the
 | `Space` | Open focused path through `xdg-open` |
 | `Enter` | Copy focused path or selected valid paths as a new clipboard item |
 | `Delete` | Remove focused/selected paths when not protected by pinning |
+| `/` | Enter fuzzy Search Mode |
 | `Ctrl+?` | Open FILE/FOLDER MULTI Help |
 | `Esc` | Clear local selection; otherwise close the dialog |
 
@@ -480,7 +483,7 @@ sudo pacman -S base-devel ncurses sqlite libx11 libxfixes \
 The current source tree builds one binary containing the TUI, daemon, and launcher modes.
 
 ```bash
-git clone https://github.com/youruser/clipstar.git
+git clone https://github.com/ronannetox/clipstar.git
 cd clipstar
 make
 ```
@@ -494,12 +497,24 @@ build/clipstar
 Useful targets:
 
 ```bash
-make          # build
-make run      # build and open the TUI
-make install  # install under ~/.local by default
-make clean    # remove build/
+make              # build TUI + daemon + launcher (build/clipstar)
+make gui          # build optional GTK4 / libadwaita GUI (build/clipstar-gtk)
+make run          # build and open the TUI
+make run-gui      # build and open clipstar-gtk in --standalone mode
+make install      # install clipstar under ~/.local by default
+make install-gui  # install clipstar-gtk, desktop entry, and systemd unit
+make clean        # remove build/
 make uninstall
+make uninstall-gui
 ```
+
+### Optional GTK4 / libadwaita GUI (`clipstar-gtk`)
+
+`clipstar-gtk` is an optional graphical frontend built separately via `make gui` (requires `gtk4` and `libadwaita-1` development packages), sharing the exact same SQLite database, fuzzy search engine, copy/open rules, and daemon IPC as the TUI.
+
+- **Resident mode (default)**: hides the pre-warmed window on copy or close and reopens instantly on subsequent invocations (`clipstar-gtk`). Start hidden at login with `clipstar-gtk --background` (or `systemctl --user enable --now clipstar-gtk.service`), and stop with `clipstar-gtk --quit`.
+- **Standalone mode**: run `clipstar-gtk --standalone` for a one-shot window that exits on copy or close.
+- **Features**: virtualized `GtkListView`, asynchronous image thumbnails, native `TEXT` editor dialog with external `VISUAL`/`EDITOR` launch (`Ctrl+E`), `URL MULTI` and `FILE/FOLDER MULTI` dialogs with `/` fuzzy search (`url:` pre-filled for URL MULTI), contextual Help (`Ctrl+?`), and `AdwAboutDialog` (`a` in main window normal mode).
 
 Manual equivalent:
 

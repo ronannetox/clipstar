@@ -121,12 +121,23 @@ int  cs_core_sync(CsCore *core, const char *search_query,
                   int force_db_reload, int *out_changed);
 
 /* Fast O(L) UTF-8 codepoint conversion & fuzzy scoring */
+typedef struct {
+    int index;
+    int fuzzy_score;
+    int match_pos[64];
+    int match_len[64];
+    int match_count;
+} CsListMatch;
+
 int  cs_utf8_to_cps(const char *src, uint32_t *out, int cap);
 int  cs_fuzzy_score_cps(const uint32_t *needle, int nlen,
                         const uint32_t *hay, int hlen,
                         const char *hay_utf8,
                         int *match_pos_out, int *match_len_out,
                         int *match_count_out);
+int  cs_fuzzy_filter_strings(const char *const *items, int count,
+                             const char *query, int is_url_list,
+                             CsListMatch *out_matches, int out_cap);
 
 /* Clip metadata helpers */
 const char *cs_type_label(int type);
@@ -140,9 +151,11 @@ int     cs_core_count_pinned_clips(CsCore *core);
 int     cs_core_toggle_pin(CsCore *core, int64_t id, int max_pins, int *out_pinned);
 void    cs_core_touch_clip(CsCore *core, int64_t id);
 int     cs_core_clip_exists(CsCore *core, int64_t id);
+int     cs_core_clip_is_pinned(CsCore *core, int64_t id);
 int     cs_core_get_type(CsCore *core, int64_t id);
 int64_t cs_core_get_latest_clip_id(CsCore *core);
 char   *cs_core_get_text_alloc(CsCore *core, int64_t id);
+unsigned char *cs_core_get_blob_alloc(CsCore *core, int64_t id, size_t *out_len);
 char   *cs_core_get_mime_type_alloc(CsCore *core, int64_t id);
 int64_t cs_core_get_generated_url_expires_at(CsCore *core, const char *url);
 int     cs_core_update_text_clip(CsCore *core, int64_t id, const char *text);

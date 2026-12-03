@@ -37,6 +37,7 @@
  * Ctrl-G                   — generate a paste or shorten selected URL items
  * Ctrl-R                   — generate an SVG QR from one TEXT/URL or multiple TEXT items
  * r / F5                   — reload
+ * a / A                    — open About window (main window only)
  * Ctrl-?                   — open contextual shortcut help
  * q / ESC                  — exit
  *
@@ -655,59 +656,12 @@ int clip_is_multi_url(const Clip *c) {
     return cs_clip_is_multi_url(c);
 }
 
-static int clip_path_stats(const Clip *c, int *out_valid, int *out_missing) {
-    if (out_valid) *out_valid = 0;
-    if (out_missing) *out_missing = 0;
-    if (!c) return 0;
-
-    if (clip_is_multi_url(c) ||
-        (c->type != CS_TYPE_FILE &&
-        c->type != CS_TYPE_FOLDER &&
-        c->type != CS_TYPE_MULTI)) {
-        return 0;
-    }
-
-    char *text = db_get_text(c->id);
-    if (!text) return 0;
-
-    int count = 0;
-    char **paths = cs_file_paths_from_payload_alloc(text, &count);
-    free(text);
-
-    if (!paths || count <= 0) {
-        cs_free_path_list(paths, count);
-        return 0;
-    }
-
-    int valid = 0;
-    int missing = 0;
-    for (int i = 0; i < count; i++) {
-        if (cs_path_type_from_path(paths[i]) < 0)
-            missing++;
-        else
-            valid++;
-    }
-
-    cs_free_path_list(paths, count);
-
-    if (out_valid) *out_valid = valid;
-    if (out_missing) *out_missing = missing;
-    return count;
-}
-
 int clip_has_missing_path(const Clip *c) {
-    int valid = 0;
-    int missing = 0;
-    clip_path_stats(c, &valid, &missing);
-    (void)valid;
-    return missing > 0;
+    return cs_ops_clip_has_missing_path(&g_core, c);
 }
 
 int clip_all_paths_missing(const Clip *c) {
-    int valid = 0;
-    int missing = 0;
-    int total = clip_path_stats(c, &valid, &missing);
-    return total > 0 && missing > 0 && valid == 0;
+    return cs_ops_clip_all_paths_missing(&g_core, c);
 }
 
 const char *display_label_for_clip(const Clip *c) {
@@ -1187,6 +1141,29 @@ int run_tui(int argc, char *argv[]) {
 
         case 18: /* Ctrl-R */
             action_generate_qr_current();
+            break;
+
+        case CS_KEY_ABOUT:
+        case 'A':
+            {
+                int previous_cursor_visible = g_main_cursor_visible;
+                int about_offset = 0;
+                g_main_cursor_visible = 0;
+                redraw(stdscr);
+
+                while (dialog_show_about(&about_offset) ==
+                       CS_HELP_RESULT_RESIZE) {
+                    clearok(stdscr, TRUE);
+                    touchwin(stdscr);
+                    redraw_deferred(stdscr);
+                }
+
+                clearok(stdscr, FALSE);
+                touchwin(stdscr);
+                g_main_cursor_visible = previous_cursor_visible;
+                redraw(stdscr);
+                marquee_note_activity(&g_footer_marquee);
+            }
             break;
 
         case CS_KEY_HELP:

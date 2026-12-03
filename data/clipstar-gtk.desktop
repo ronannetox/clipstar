@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=clipstar (GTK)
+GenericName=Clipboard Manager
+Comment=Fast GTK4/libadwaita clipboard history manager
+StartupNotify=true
+StartupWMClass=io.github.ronannetox.clipstar
+Exec=clipstar-gtk
+Icon=clipstar
+Terminal=false
+Type=Application
+Categories=Utility;GTK;
+Keywords=clipboard;copy;paste;history;
+X-GNOME-UsesNotifications=true

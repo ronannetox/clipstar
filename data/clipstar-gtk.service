@@ -1,0 +1,13 @@
+[Unit]
+Description=clipstar GTK4/libadwaita resident frontend
+After=graphical-session.target clipstar.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/clipstar-gtk --background
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

@@ -28,6 +28,8 @@
 
 #include "clipstar.h"
 #include "clipstar-core.h"
+#include "clipstar-ops.h"
+#include "clipstar-ipc.h"
 #include "common.h"
 
 #include <ncurses.h>
@@ -54,6 +56,7 @@
 
 #define CS_REFRESH_MS   100
 #define CS_KEY_HELP      31
+#define CS_KEY_ABOUT    'a'
 
 #define CP_NORMAL    1
 #define CP_SELECTED  2
@@ -104,8 +107,21 @@ typedef enum {
     CS_HELP_MAIN = 0,
     CS_HELP_SEARCH,
     CS_HELP_MULTI_URL,
-    CS_HELP_MULTI_FILES
+    CS_HELP_MULTI_FILES,
+    CS_HELP_MULTI_URL_SEARCH,
+    CS_HELP_MULTI_FILES_SEARCH
 } CsHelpContext;
+
+typedef struct {
+    char          query[CS_SEARCH_MAX];
+    int           len;
+    int           pos;
+    int           view_start_byte;
+    char          kill_buf[CS_SEARCH_MAX];
+    unsigned char mb_buf[4];
+    int           mb_len;
+    mbstate_t     mb_st;
+} CsSearchInput;
 
 typedef enum {
     CS_HELP_RESULT_CLOSED = 0,
@@ -218,6 +234,16 @@ int clip_index_by_id(int64_t id);
 int main_expiry_index(int64_t now_ms);
 int main_detail_index(void);
 void mvwaddstr_trunc(WINDOW *win, int y, int x, const char *str, int width);
+void mvwaddstr_trunc_highlight(WINDOW *win, int y, int x,
+                               const char *str, int width,
+                               attr_t base_attr,
+                               const int *match_pos, const int *match_len,
+                               int match_count);
+void draw_search_input_bar(WINDOW *win, int y, int x, int width,
+                           const char *prefix,
+                           const char *query, int len, int pos,
+                           int *view_start_byte,
+                           int show_cursor, int color_pair);
 void draw_marquee(WINDOW *win, int row, int x, int width, const char *text, CsMarqueeState *state);
 int draw_message_right(WINDOW *win, int row, int cols, int max_width, const char *msg);
 int footer_message_max_width(int available_width);
@@ -231,8 +257,25 @@ int dialog_confirm_embedded(const char *title, const char *line1, const char *li
                             CsDialogResizeHandler resize_handler,
                             void *resize_userdata);
 CsHelpResult dialog_show_help(CsHelpContext context, int *saved_offset);
+CsHelpResult dialog_show_about(int *saved_offset);
 int confirm_delete_all(void);
 void init_colors(void);
+void cs_search_input_reset(CsSearchInput *si, const char *initial_text);
+int  cs_search_input_insert(CsSearchInput *si, int ch);
+void cs_search_input_move_bol(CsSearchInput *si);
+void cs_search_input_move_eol(CsSearchInput *si);
+void cs_search_input_move_left(CsSearchInput *si);
+void cs_search_input_move_right(CsSearchInput *si);
+void cs_search_input_move_word_left(CsSearchInput *si);
+void cs_search_input_move_word_right(CsSearchInput *si);
+int  cs_search_input_backspace(CsSearchInput *si);
+int  cs_search_input_delete_forward(CsSearchInput *si);
+int  cs_search_input_delete_word_backward(CsSearchInput *si);
+int  cs_search_input_delete_word_forward(CsSearchInput *si);
+int  cs_search_input_kill_eol(CsSearchInput *si);
+int  cs_search_input_kill_bol(CsSearchInput *si);
+int  cs_search_input_yank(CsSearchInput *si);
+int  cs_search_input_transpose(CsSearchInput *si);
 void search_clear(void);
 void search_start(void);
 int search_results_ready(void);
@@ -276,6 +319,6 @@ char *build_gnome_file_payload(const char *raw_text, size_t *out_len);
 char **cs_file_paths_from_payload_alloc(const char *text, int *out_count);
 const char *type_label(int type);
 const char *display_label_for_clip(const Clip *c);
-const char *multi_footer_shortcuts(int is_url_list);
+const char *multi_footer_shortcuts(int is_url_list, int search_active);
 
 #endif

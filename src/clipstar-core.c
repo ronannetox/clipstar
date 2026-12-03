@@ -1190,7 +1190,11 @@ static int cs_core_reload_db(CsCore *core) {
         const char *prev = (const char *)sqlite3_column_text(stmt, 2);
         const char *src  = (prev && prev[0]) ? prev : "";
         size_t prev_len = strlen(src);
-        if (prev_len > CS_PREVIEW_LEN) prev_len = CS_PREVIEW_LEN;
+        if (prev_len > CS_PREVIEW_LEN) {
+            prev_len = CS_PREVIEW_LEN;
+            while (prev_len > 0 && ((unsigned char)src[prev_len] & 0xC0) == 0x80)
+                prev_len--;
+        }
 
         c->preview = malloc(prev_len + 1);
         if (c->preview) {
@@ -1357,6 +1361,190 @@ static int cs_ascii_is_all_digits(const char *s, size_t len) {
     return 1;
 }
 
+static int cs_score_terms_against_hay(const CsQueryTerm *terms, int term_count,
+                                      const uint32_t *full_fold, int full_len,
+                                      const uint32_t *hay_fold,
+                                      const uint32_t *hay_lower,
+                                      const uint8_t  *hay_bonus,
+                                      int hlen,
+                                      const char *hay_utf8,
+                                      int *match_pos_out, int *match_len_out,
+                                      int *match_count_out) {
+    if (match_count_out) *match_count_out = 0;
+    if (!terms || term_count <= 0) return 0;
+
+    if (term_count == 1) {
+        return cs_fuzzy_score_rich(
+            terms[0].fold, terms[0].lower, terms[0].len,
+            hay_fold, hay_lower, hay_bonus, hlen,
+            hay_utf8, match_pos_out, match_len_out, match_count_out,
+            NULL, NULL);
+    }
+
+    /* Multi-term AND matching: every term must match in any order */
+    CsMatchRange all_ranges[128];
+    int total_ranges = 0;
+    int prev_start_cp = -1;
+    int order_bonus = 0;
+    int sum_score = 0;
+
+    for (int t = 0; t < term_count; t++) {
+        int t_pos[64], t_len[64], t_cnt = 0;
+        int start_cp = -1, end_cp = -1;
+        int ts = cs_fuzzy_score_rich(
+            terms[t].fold, terms[t].lower, terms[t].len,
+            hay_fold, hay_lower, hay_bonus, hlen,
+            hay_utf8, t_pos, t_len, &t_cnt, &start_cp, &end_cp);
+        if (ts <= 0)
+            return 0;
+
+        sum_score += ts;
+        if (t > 0 && start_cp > prev_start_cp)
+            order_bonus += 40;
+        prev_start_cp = start_cp;
+
+        for (int r = 0; r < t_cnt && total_ranges < 128; r++) {
+            all_ranges[total_ranges].pos = t_pos[r];
+            all_ranges[total_ranges].len = t_len[r];
+            total_ranges++;
+        }
+    }
+
+    int phrase_bonus = cs_cps_contains_contiguous(
+        hay_fold, hlen, full_fold, full_len) ? 120 : 0;
+    if (match_pos_out && match_len_out && match_count_out) {
+        *match_count_out = cs_merge_match_ranges(all_ranges, total_ranges,
+                                                 match_pos_out, match_len_out, 64);
+    }
+    return sum_score + order_bonus + phrase_bonus;
+}
+
+static int cmp_list_matches_score(const void *a, const void *b) {
+    const CsListMatch *ma = (const CsListMatch *)a;
+    const CsListMatch *mb = (const CsListMatch *)b;
+    if (mb->fuzzy_score != ma->fuzzy_score)
+        return mb->fuzzy_score - ma->fuzzy_score;
+    return ma->index - mb->index;
+}
+
+int cs_fuzzy_filter_strings(const char *const *items, int count,
+                            const char *query, int is_url_list,
+                            CsListMatch *out_matches, int out_cap) {
+    if (!items || count <= 0 || !out_matches || out_cap <= 0)
+        return 0;
+
+    int limit = count < out_cap ? count : out_cap;
+    if (!query || query[0] == '\0') {
+        for (int i = 0; i < limit; i++) {
+            out_matches[i].index = i;
+            out_matches[i].fuzzy_score = 1;
+            out_matches[i].match_count = 0;
+        }
+        return limit;
+    }
+
+    const char *qstart = query;
+    while (*qstart == ' ' || *qstart == '\t' || *qstart == '\r' || *qstart == '\n')
+        qstart++;
+    size_t qlen = strlen(qstart);
+    while (qlen > 0 && (qstart[qlen - 1] == ' ' || qstart[qlen - 1] == '\t' ||
+                        qstart[qlen - 1] == '\r' || qstart[qlen - 1] == '\n'))
+        qlen--;
+
+    int url_only = 0;
+    if (qlen >= 4 && strncasecmp(qstart, "url:", 4) == 0) {
+        url_only = 1;
+        qstart += 4;
+        qlen -= 4;
+        while (qlen > 0 && (*qstart == ' ' || *qstart == '\t' ||
+                            *qstart == '\r' || *qstart == '\n')) {
+            qstart++;
+            qlen--;
+        }
+    }
+
+    CsQueryTerm terms[CS_MAX_QUERY_TERMS];
+    int term_count = 0;
+    {
+        const char *p = qstart;
+        const char *end = qstart + qlen;
+        while (p < end && term_count < CS_MAX_QUERY_TERMS) {
+            while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+                p++;
+            if (p >= end) break;
+            const char *tstart = p;
+            while (p < end && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+                p++;
+            int tlen = utf8_to_cps_full(tstart, (size_t)(p - tstart),
+                                        terms[term_count].fold,
+                                        terms[term_count].lower,
+                                        NULL, CS_SEARCH_MAX);
+            if (tlen > 0) {
+                terms[term_count].len = tlen;
+                term_count++;
+            }
+        }
+    }
+
+    if (term_count == 0) {
+        if (url_only && !is_url_list)
+            return 0;
+        for (int i = 0; i < limit; i++) {
+            out_matches[i].index = i;
+            out_matches[i].fuzzy_score = 1;
+            out_matches[i].match_count = 0;
+        }
+        return limit;
+    }
+
+    if (url_only) {
+        if (!is_url_list) return 0;
+    } else {
+        if (is_url_list) return 0;
+    }
+
+    uint32_t full_fold[CS_SEARCH_MAX];
+    uint32_t full_lower[CS_SEARCH_MAX];
+    int full_len = utf8_to_cps_full(qstart, qlen, full_fold, full_lower,
+                                    NULL, CS_SEARCH_MAX);
+
+    uint32_t hay_fold[CS_FUZZY_MAX_CP];
+    uint32_t hay_lower[CS_FUZZY_MAX_CP];
+    uint8_t  hay_bonus[CS_FUZZY_MAX_CP];
+
+    int kept = 0;
+    for (int i = 0; i < count && kept < out_cap; i++) {
+        const char *s = items[i] ? items[i] : "";
+        int hlen = utf8_to_cps_full(s, strlen(s), hay_fold, hay_lower,
+                                    hay_bonus, CS_FUZZY_MAX_CP);
+
+        int tmp_pos[64], tmp_len[64], tmp_cnt = 0;
+        int score = cs_score_terms_against_hay(
+            terms, term_count, full_fold, full_len,
+            hay_fold, hay_lower, hay_bonus, hlen,
+            s, tmp_pos, tmp_len, &tmp_cnt);
+
+        if (score <= 0) continue;
+
+        CsListMatch *dst = &out_matches[kept];
+        dst->index = i;
+        dst->fuzzy_score = score;
+        if (tmp_cnt > 0) {
+            memcpy(dst->match_pos, tmp_pos, (size_t)tmp_cnt * sizeof(int));
+            memcpy(dst->match_len, tmp_len, (size_t)tmp_cnt * sizeof(int));
+            dst->match_count = tmp_cnt;
+        } else {
+            dst->match_count = 0;
+        }
+        kept++;
+    }
+
+    if (kept > 1)
+        qsort(out_matches, (size_t)kept, sizeof(CsListMatch), cmp_list_matches_score);
+
+    return kept;
+}
+
 static int cs_core_rebuild_view(CsCore *core, const char *query) {
     if (!query) query = "";
 
@@ -1474,53 +1662,10 @@ static int cs_core_rebuild_view(CsCore *core, const char *query) {
                     (cc->preview_cp_len > 0 && bonus_arena) ? (bonus_arena + cc->preview_cp_off) : NULL;
 
                 int tmp_pos[64], tmp_len[64], tmp_cnt = 0;
-                int s_prev = 0;
-
-                if (term_count == 1) {
-                    s_prev = cs_fuzzy_score_rich(
-                        terms[0].fold, terms[0].lower, terms[0].len,
-                        prev_fold, prev_lower, prev_bonus, cc->preview_cp_len,
-                        prev_utf8, tmp_pos, tmp_len, &tmp_cnt, NULL, NULL);
-                } else {
-                    /* Multi-term AND matching: every term must match in any order */
-                    CsMatchRange all_ranges[128];
-                    int total_ranges = 0;
-                    int prev_start_cp = -1;
-                    int order_bonus = 0;
-                    int sum_score = 0;
-                    int all_matched = 1;
-
-                    for (int t = 0; t < term_count; t++) {
-                        int t_pos[64], t_len[64], t_cnt = 0;
-                        int start_cp = -1, end_cp = -1;
-                        int ts = cs_fuzzy_score_rich(
-                            terms[t].fold, terms[t].lower, terms[t].len,
-                            prev_fold, prev_lower, prev_bonus, cc->preview_cp_len,
-                            prev_utf8, t_pos, t_len, &t_cnt, &start_cp, &end_cp);
-                        if (ts <= 0) {
-                            all_matched = 0;
-                            break;
-                        }
-                        sum_score += ts;
-                        if (t > 0 && start_cp > prev_start_cp)
-                            order_bonus += 40;
-                        prev_start_cp = start_cp;
-
-                        for (int r = 0; r < t_cnt && total_ranges < 128; r++) {
-                            all_ranges[total_ranges].pos = t_pos[r];
-                            all_ranges[total_ranges].len = t_len[r];
-                            total_ranges++;
-                        }
-                    }
-
-                    if (all_matched) {
-                        int phrase_bonus = cs_cps_contains_contiguous(
-                            prev_fold, cc->preview_cp_len, full_fold, full_len) ? 120 : 0;
-                        s_prev = sum_score + order_bonus + phrase_bonus;
-                        tmp_cnt = cs_merge_match_ranges(all_ranges, total_ranges,
-                                                        tmp_pos, tmp_len, 64);
-                    }
-                }
+                int s_prev = cs_score_terms_against_hay(
+                    terms, term_count, full_fold, full_len,
+                    prev_fold, prev_lower, prev_bonus, cc->preview_cp_len,
+                    prev_utf8, tmp_pos, tmp_len, &tmp_cnt);
 
                 /* Focus default search on TEXT items when scores are close */
                 if (s_prev > 0 && !url_only && cc->clip.type == CS_TYPE_TEXT) {
@@ -1872,6 +2017,44 @@ char *cs_core_get_text_alloc(CsCore *core, int64_t id) {
     return res;
 }
 
+unsigned char *cs_core_get_blob_alloc(CsCore *core, int64_t id, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!core || !core->db || id < 0) return NULL;
+
+    sqlite3_stmt *stmt = NULL;
+    unsigned char *res = NULL;
+    if (sqlite3_prepare_v2(core->db, "SELECT blob FROM clips WHERE id=?;", -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, id);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            const void *data = sqlite3_column_blob(stmt, 0);
+            int nbytes = sqlite3_column_bytes(stmt, 0);
+            if (data && nbytes > 0) {
+                res = malloc((size_t)nbytes);
+                if (res) {
+                    memcpy(res, data, (size_t)nbytes);
+                    if (out_len) *out_len = (size_t)nbytes;
+                }
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+    return res;
+}
+
+int cs_core_clip_is_pinned(CsCore *core, int64_t id) {
+    if (!core || !core->db || id < 0) return 0;
+
+    sqlite3_stmt *stmt = NULL;
+    int pinned = 0;
+    if (sqlite3_prepare_v2(core->db, "SELECT starred FROM clips WHERE id = ?;", -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, id);
+        if (sqlite3_step(stmt) == SQLITE_ROW)
+            pinned = sqlite3_column_int(stmt, 0) != 0;
+        sqlite3_finalize(stmt);
+    }
+    return pinned;
+}
+
 static char *cs_text_preview_alloc(const char *text) {
     if (!text || !text[0]) return strdup("(empty)");
 
@@ -1882,6 +2065,14 @@ static char *cs_text_preview_alloc(const char *text) {
     for (; text[i] && j < 120; i++) {
         unsigned char c = (unsigned char)text[i];
         tmp[j++] = (c == '\n' || c == '\r' || c == '\t') ? ' ' : (char)c;
+    }
+    /* Never truncate in the middle of a multi-byte UTF-8 sequence */
+    if (text[i] && ((unsigned char)text[i] & 0xC0) == 0x80) {
+        while (j > 0 && ((unsigned char)tmp[j - 1] & 0xC0) == 0x80)
+            j--;
+        if (j > 0 && ((unsigned char)tmp[j - 1] & 0x80) != 0)
+            j--;
+        tmp[j] = '\0';
     }
 
     char buf[256];
@@ -1916,7 +2107,7 @@ int cs_core_update_text_clip(CsCore *core, int64_t id, const char *text) {
 
     free(preview);
     if (ok) {
-        cs_core_fts_sync(core);
+        /* clips_fts_au trigger already keeps clips_fts synchronized on UPDATE */
         core->cache_dirty = 1;
     }
     return ok;
